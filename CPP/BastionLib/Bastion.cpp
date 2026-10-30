@@ -25,6 +25,15 @@
 
 #include "Bastion.h"
 #include "Bastion_internal.h"
+
+// 8 链白化字映射的 AVX2 版本只在 x86 且开启 AVX2 编译时启用
+#if defined(__AVX2__) && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define BASTION_HASH_AVX2 1
+#else
+#define BASTION_HASH_AVX2 0
+#endif
+
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -36,11 +45,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <new>
 
 namespace {
 
-// 压缩函数是手动展开 16 轮，编译期核对常量，改轮数时不会漏同步
-static_assert(ARX_ROUNDS == 16, "ARX_ROUNDS must match the unrolled rounds");
 // GF(2^8) 用的不可约多项式 0x12D
 constexpr uint8_t GF8_POLY = 0x2D;
 
@@ -131,7 +139,7 @@ inline uint32_t sboxWordApply32(uint32_t v) {
            sbox0T0[(uint8_t)v];
 }
 
-// 库加载时初始化 S 盒
+// 库加载时跑一次，初始化 S 盒（轮常数已改为编译期固定表 kRoundConstants）
 struct Initializer {
     Initializer() {
         uint8_t base[256];
@@ -145,7 +153,7 @@ struct Initializer {
             }
         }
 
-        // 预先移位到对应字节位置
+        // 预先移位，查表一步到位
         for (int i = 0; i < 256; i++) {
             sbox0T0[i]  = (uint32_t)sboxes[0][i];
             sbox1T8[i]  = (uint32_t)sboxes[1][i] << 8;
@@ -156,14 +164,21 @@ struct Initializer {
 };
 static Initializer g_init;
 
-// 密钥扩展，输出 144 个 uint32（当 72 个 uint64 用）
-void expandKey(BlockCipher* c, const uint8_t* key) {
-    int totalWords = (c->rounds + 2) * 8;  // 144 个 uint32
-    // uint64 数组当 uint32 用，小端平台布局一样
-    uint32_t* w = reinterpret_cast<uint32_t*>(c->roundKeys);
+// 密钥扩展，从 8 个密钥字展开轮密钥，分组密码与哈希压缩共用
+static void expandKeyWords(BlockCipher* c, const uint32_t m[8]) {
+    // 轮数超出轮密钥容量时 totalWords 会超出 w 与 roundKeys，先把轮数夹到固定范围
+    int rounds = c->rounds;
+    if (rounds < 1) rounds = 1;
+    if (rounds > DEFAULT_ROUNDS) rounds = DEFAULT_ROUNDS;
+    c->rounds = rounds;
+
+    int totalWords = (rounds + 2) * 8;  // 144 个 uint32
+    // 先在独立的 uint32 数组里展开，再按字节拷进轮密钥
+    // 轮密钥按 uint64 读取，跨类型写同一块内存容易触发严格别名问题
+    uint32_t w[MAX_ROUND_KEYS * 2];
 
     for (int i = 0; i < 8; i++) {
-        w[i] = readU32LE(key + i * 4);
+        w[i] = m[i];
     }
 
     for (int i = 8; i < totalWords; i++) {
@@ -176,22 +191,35 @@ void expandKey(BlockCipher* c, const uint8_t* key) {
             temp = rotl32(temp, 16);
             temp += rotl32(temp, 7);
         } else {
+            // 每步都掺 xmx，扩散更充分
             temp = xmxFinalize(temp);
         }
         w[i] = w[i - 8] ^ temp;
     }
 
-    // 轮常数预合并进轮密钥，运行时少一次异或
-    for (int r = 0; r < c->rounds; r++) {
+    // 把圆周率派生的固定轮常数预合并进轮密钥，运行时少一次异或
+    for (int r = 0; r < rounds; r++) {
         int base = (r + 1) * 8;  // 跳过输入白化 w[0..7]
         for (int k = 0; k < 8; k++) {
             w[base + k] ^= kRoundConstants[r][k];
         }
     }
+
+    // uint64 数组当 uint32 用，小端平台布局一样
+    std::memcpy(c->roundKeys, w, (size_t)totalWords * sizeof(uint32_t));
 }
 
-// 16 轮加密，全在寄存器里跑
-__forceinline void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
+// 密钥扩展，从 32 字节密钥装载后展开
+void expandKey(BlockCipher* c, const uint8_t* key) {
+    uint32_t m[8];
+    for (int i = 0; i < 8; i++) {
+        m[i] = readU32LE(key + i * 4);
+    }
+    expandKeyWords(c, m);
+}
+
+// 16 轮加密全在寄存器里跑，不用访存
+BASTION_FORCE_INLINE void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
                                       uint32_t& s4, uint32_t& s5, uint32_t& s6, uint32_t& s7,
                                       int rounds, const uint64_t* keys) {
     // 输入白化
@@ -204,14 +232,14 @@ __forceinline void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
     for (int r = 0; r < rounds; r++) {
         // 偶数轮用 G_Mix，奇数轮用 H_Mix
         if ((r & 1) == 0) {
-            // G_Mix
+            // G_Mix：旋转+加法绑一起，消除单轮差分权重为 0 的路径
             s0 += rotr32(s2, GM_R5); s1 += rotr32(s3, GM_R5);
             s6 ^= s0; s7 ^= s1;
             s6 = rotr32(s6, GM_R1); s7 = rotr32(s7, GM_R1);
             s4 += rotr32(s6, GM_R6); s5 += rotr32(s7, GM_R6);
             s2 ^= s4; s3 ^= s5;
             s2 = rotr32(s2, GM_R2); s3 = rotr32(s3, GM_R2);
-            // 折回 XOR
+            // 折回 XOR，s4 反馈到 s0，不让数据只往一个方向流
             s0 ^= rotr32(s4, GM_R9); s1 ^= rotr32(s5, GM_R9);
             s0 += rotr32(s2, GM_R7); s1 += rotr32(s3, GM_R7);
             s6 ^= s0; s7 ^= s1;
@@ -220,7 +248,7 @@ __forceinline void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
             s2 ^= s4; s3 ^= s5;
             s2 = rotr32(s2, GM_R4); s3 = rotr32(s3, GM_R4);
         } else {
-            // H_Mix，旋转量不同
+            // H_Mix 辅助扩散，结构和 G_Mix 一样，旋转量不同
             s0 += rotr32(s2, HM_R5); s1 += rotr32(s3, HM_R5);
             s6 ^= s0; s7 ^= s1;
             s6 = rotr32(s6, HM_R1); s7 = rotr32(s7, HM_R1);
@@ -239,7 +267,7 @@ __forceinline void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
         // ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
         { uint32_t t = s0; s0 = s2; s2 = s7; s7 = s1; s1 = s5; s5 = s4; s4 = s3; s3 = s6; s6 = t; }
 
-        // AddRoundKey
+        // AddRoundKey，圆周率派生的固定轮常数已在密钥扩展时预合并，不用再查表
         s0 ^= (uint32_t)keys[ki]; s1 ^= (uint32_t)(keys[ki] >> 32);
         s2 ^= (uint32_t)keys[ki + 1]; s3 ^= (uint32_t)(keys[ki + 1] >> 32);
         s4 ^= (uint32_t)keys[ki + 2]; s5 ^= (uint32_t)(keys[ki + 2] >> 32);
@@ -254,8 +282,8 @@ __forceinline void encryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
     s6 ^= (uint32_t)keys[ki + 3]; s7 ^= (uint32_t)(keys[ki + 3] >> 32);
 }
 
-// 16 轮解密
-__forceinline void decryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
+// 16 轮解密，加密的逆过程
+BASTION_FORCE_INLINE void decryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
                                       uint32_t& s4, uint32_t& s5, uint32_t& s6, uint32_t& s7,
                                       int rounds, const uint64_t* keys) {
     // 先解除输出白化
@@ -278,11 +306,12 @@ __forceinline void decryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
 
         // 逆 ColumnMix
         if ((r & 1) == 0) {
-            // 逆 G_Mix
+            // 逆 G_Mix，倒着把每一步还原
             s2 = rotl32(s2, GM_R4) ^ s4; s3 = rotl32(s3, GM_R4) ^ s5;
             s4 -= rotr32(s6, GM_R8); s5 -= rotr32(s7, GM_R8);
             s6 = rotl32(s6, GM_R3) ^ s0; s7 = rotl32(s7, GM_R3) ^ s1;
             s0 -= rotr32(s2, GM_R7); s1 -= rotr32(s3, GM_R7);
+            // 折回 XOR 自逆，再异或一次就回去了
             s0 ^= rotr32(s4, GM_R9); s1 ^= rotr32(s5, GM_R9);
             s2 = rotl32(s2, GM_R2) ^ s4; s3 = rotl32(s3, GM_R2) ^ s5;
             s4 -= rotr32(s6, GM_R6); s5 -= rotr32(s7, GM_R6);
@@ -309,199 +338,434 @@ __forceinline void decryptBlockInline(uint32_t& s0, uint32_t& s1, uint32_t& s2, 
     s6 ^= (uint32_t)keys[3]; s7 ^= (uint32_t)(keys[3] >> 32);
 }
 
-// ARX 压缩函数
-
-// ARX 一轮变换，IsG=true 走 G_Mix，false 走 H_Mix
-template<bool IsG>
-inline void arxRoundT(uint32_t& s0, uint32_t& s1, uint32_t& s2, uint32_t& s3,
-                      uint32_t& s4, uint32_t& s5, uint32_t& s6, uint32_t& s7) {
-    if constexpr (IsG) {
-        s0 += rotr32(s2, GM_R5); s1 += rotr32(s3, GM_R5);
-        s6 ^= s0; s7 ^= s1;
-        s6 = rotr32(s6, GM_R1); s7 = rotr32(s7, GM_R1);
-        s4 += rotr32(s6, GM_R6); s5 += rotr32(s7, GM_R6);
-        s2 ^= s4; s3 ^= s5;
-        s2 = rotr32(s2, GM_R2); s3 = rotr32(s3, GM_R2);
-        s0 ^= rotr32(s4, GM_R9); s1 ^= rotr32(s5, GM_R9);
-        s0 += rotr32(s2, GM_R7); s1 += rotr32(s3, GM_R7);
-        s6 ^= s0; s7 ^= s1;
-        s6 = rotr32(s6, GM_R3); s7 = rotr32(s7, GM_R3);
-        s4 += rotr32(s6, GM_R8); s5 += rotr32(s7, GM_R8);
-        s2 ^= s4; s3 ^= s5;
-        s2 = rotr32(s2, GM_R4); s3 = rotr32(s3, GM_R4);
-    } else {
-        s0 += rotr32(s2, HM_R5); s1 += rotr32(s3, HM_R5);
-        s6 ^= s0; s7 ^= s1;
-        s6 = rotr32(s6, HM_R1); s7 = rotr32(s7, HM_R1);
-        s4 += rotr32(s6, HM_R6); s5 += rotr32(s7, HM_R6);
-        s2 ^= s4; s3 ^= s5;
-        s2 = rotr32(s2, HM_R2); s3 = rotr32(s3, HM_R2);
-        s0 ^= rotr32(s4, HM_R9); s1 ^= rotr32(s5, HM_R9);
-        s0 += rotr32(s2, HM_R7); s1 += rotr32(s3, HM_R7);
-        s6 ^= s0; s7 ^= s1;
-        s6 = rotr32(s6, HM_R3); s7 = rotr32(s7, HM_R3);
-        s4 += rotr32(s6, HM_R8); s5 += rotr32(s7, HM_R8);
-        s2 ^= s4; s3 ^= s5;
-        s2 = rotr32(s2, HM_R4); s3 = rotr32(s3, HM_R4);
-    }
-    // ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
-    { uint32_t t = s0; s0 = s2; s2 = s7; s7 = s1; s1 = s5; s5 = s4; s4 = s3; s3 = s6; s6 = t; }
-}
-
-// 压缩一个 32 字节消息块，16 轮 ARX，Davies-Meyer 前馈；last=true 时注入封口常数
-void arxCompress(uint32_t state[8], const uint8_t* block, bool last) {
-    uint32_t m[8];
-    for (int i = 0; i < 8; i++) m[i] = readU32LE(block + i * 4);
-
-    // 保存旧状态，前馈用
-    uint32_t o0 = state[0], o1 = state[1], o2 = state[2], o3 = state[3];
-    uint32_t o4 = state[4], o5 = state[5], o6 = state[6], o7 = state[7];
-
-    // 封口常数只加在吸收阶段，不参与末尾前馈
-    uint32_t f0 = last ? kFinalConst[0] : 0u, f1 = last ? kFinalConst[1] : 0u;
-    uint32_t f2 = last ? kFinalConst[2] : 0u, f3 = last ? kFinalConst[3] : 0u;
-    uint32_t f4 = last ? kFinalConst[4] : 0u, f5 = last ? kFinalConst[5] : 0u;
-    uint32_t f6 = last ? kFinalConst[6] : 0u, f7 = last ? kFinalConst[7] : 0u;
-
-    // 消息模加注入（末块含封口常数）
-    uint32_t s0 = o0 + m[0] + f0, s1 = o1 + m[1] + f1, s2 = o2 + m[2] + f2, s3 = o3 + m[3] + f3;
-    uint32_t s4 = o4 + m[4] + f4, s5 = o5 + m[5] + f5, s6 = o6 + m[6] + f6, s7 = o7 + m[7] + f7;
-
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r0 G
-    s0 ^= kRoundConstants[0][0]; s1 ^= kRoundConstants[0][1]; s2 ^= kRoundConstants[0][2]; s3 ^= kRoundConstants[0][3];
-    s4 ^= kRoundConstants[0][4]; s5 ^= kRoundConstants[0][5]; s6 ^= kRoundConstants[0][6]; s7 ^= kRoundConstants[0][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r1 H
-    s0 ^= kRoundConstants[1][0]; s1 ^= kRoundConstants[1][1]; s2 ^= kRoundConstants[1][2]; s3 ^= kRoundConstants[1][3];
-    s4 ^= kRoundConstants[1][4]; s5 ^= kRoundConstants[1][5]; s6 ^= kRoundConstants[1][6]; s7 ^= kRoundConstants[1][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r2 G
-    s0 ^= kRoundConstants[2][0]; s1 ^= kRoundConstants[2][1]; s2 ^= kRoundConstants[2][2]; s3 ^= kRoundConstants[2][3];
-    s4 ^= kRoundConstants[2][4]; s5 ^= kRoundConstants[2][5]; s6 ^= kRoundConstants[2][6]; s7 ^= kRoundConstants[2][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r3 H
-    s0 ^= kRoundConstants[3][0]; s1 ^= kRoundConstants[3][1]; s2 ^= kRoundConstants[3][2]; s3 ^= kRoundConstants[3][3];
-    s4 ^= kRoundConstants[3][4]; s5 ^= kRoundConstants[3][5]; s6 ^= kRoundConstants[3][6]; s7 ^= kRoundConstants[3][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r4 G
-    s0 ^= kRoundConstants[4][0]; s1 ^= kRoundConstants[4][1]; s2 ^= kRoundConstants[4][2]; s3 ^= kRoundConstants[4][3];
-    s4 ^= kRoundConstants[4][4]; s5 ^= kRoundConstants[4][5]; s6 ^= kRoundConstants[4][6]; s7 ^= kRoundConstants[4][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r5 H
-    s0 ^= kRoundConstants[5][0]; s1 ^= kRoundConstants[5][1]; s2 ^= kRoundConstants[5][2]; s3 ^= kRoundConstants[5][3];
-    s4 ^= kRoundConstants[5][4]; s5 ^= kRoundConstants[5][5]; s6 ^= kRoundConstants[5][6]; s7 ^= kRoundConstants[5][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r6 G
-    s0 ^= kRoundConstants[6][0]; s1 ^= kRoundConstants[6][1]; s2 ^= kRoundConstants[6][2]; s3 ^= kRoundConstants[6][3];
-    s4 ^= kRoundConstants[6][4]; s5 ^= kRoundConstants[6][5]; s6 ^= kRoundConstants[6][6]; s7 ^= kRoundConstants[6][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r7 H
-    s0 ^= kRoundConstants[7][0]; s1 ^= kRoundConstants[7][1]; s2 ^= kRoundConstants[7][2]; s3 ^= kRoundConstants[7][3];
-    s4 ^= kRoundConstants[7][4]; s5 ^= kRoundConstants[7][5]; s6 ^= kRoundConstants[7][6]; s7 ^= kRoundConstants[7][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r8 G
-    s0 ^= kRoundConstants[8][0]; s1 ^= kRoundConstants[8][1]; s2 ^= kRoundConstants[8][2]; s3 ^= kRoundConstants[8][3];
-    s4 ^= kRoundConstants[8][4]; s5 ^= kRoundConstants[8][5]; s6 ^= kRoundConstants[8][6]; s7 ^= kRoundConstants[8][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r9 H
-    s0 ^= kRoundConstants[9][0]; s1 ^= kRoundConstants[9][1]; s2 ^= kRoundConstants[9][2]; s3 ^= kRoundConstants[9][3];
-    s4 ^= kRoundConstants[9][4]; s5 ^= kRoundConstants[9][5]; s6 ^= kRoundConstants[9][6]; s7 ^= kRoundConstants[9][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r10 G
-    s0 ^= kRoundConstants[10][0]; s1 ^= kRoundConstants[10][1]; s2 ^= kRoundConstants[10][2]; s3 ^= kRoundConstants[10][3];
-    s4 ^= kRoundConstants[10][4]; s5 ^= kRoundConstants[10][5]; s6 ^= kRoundConstants[10][6]; s7 ^= kRoundConstants[10][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7); // r11 H
-    s0 ^= kRoundConstants[11][0]; s1 ^= kRoundConstants[11][1]; s2 ^= kRoundConstants[11][2]; s3 ^= kRoundConstants[11][3];
-    s4 ^= kRoundConstants[11][4]; s5 ^= kRoundConstants[11][5]; s6 ^= kRoundConstants[11][6]; s7 ^= kRoundConstants[11][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r12 G
-    s0 ^= kRoundConstants[12][0]; s1 ^= kRoundConstants[12][1]; s2 ^= kRoundConstants[12][2]; s3 ^= kRoundConstants[12][3];
-    s4 ^= kRoundConstants[12][4]; s5 ^= kRoundConstants[12][5]; s6 ^= kRoundConstants[12][6]; s7 ^= kRoundConstants[12][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r13 H
-    s0 ^= kRoundConstants[13][0]; s1 ^= kRoundConstants[13][1]; s2 ^= kRoundConstants[13][2]; s3 ^= kRoundConstants[13][3];
-    s4 ^= kRoundConstants[13][4]; s5 ^= kRoundConstants[13][5]; s6 ^= kRoundConstants[13][6]; s7 ^= kRoundConstants[13][7];
-    arxRoundT<true>(s0, s1, s2, s3, s4, s5, s6, s7);   // r14 G
-    s0 ^= kRoundConstants[14][0]; s1 ^= kRoundConstants[14][1]; s2 ^= kRoundConstants[14][2]; s3 ^= kRoundConstants[14][3];
-    s4 ^= kRoundConstants[14][4]; s5 ^= kRoundConstants[14][5]; s6 ^= kRoundConstants[14][6]; s7 ^= kRoundConstants[14][7];
-    arxRoundT<false>(s0, s1, s2, s3, s4, s5, s6, s7);  // r15 H
-    s0 ^= kRoundConstants[15][0]; s1 ^= kRoundConstants[15][1]; s2 ^= kRoundConstants[15][2]; s3 ^= kRoundConstants[15][3];
-    s4 ^= kRoundConstants[15][4]; s5 ^= kRoundConstants[15][5]; s6 ^= kRoundConstants[15][6]; s7 ^= kRoundConstants[15][7];
-
-    // Davies-Meyer 前馈
-    state[0] = (s0 ^ o0) + m[0]; state[1] = (s1 ^ o1) + m[1];
-    state[2] = (s2 ^ o2) + m[2]; state[3] = (s3 ^ o3) + m[3];
-    state[4] = (s4 ^ o4) + m[4]; state[5] = (s5 ^ o5) + m[5];
-    state[6] = (s6 ^ o6) + m[6]; state[7] = (s7 ^ o7) + m[7];
-}
-
-// SHA-256 初始 IV，素数平方根小数部分
-const uint32_t ARX_INIT_STATE[8] = {
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-};
-
 // 哈希函数
 
+// 树形哈希：1 KiB chunk 内部顺序压缩，chunk 间 8 链 SIMD 并行，最后二叉树合并
+constexpr int HASH_GROUP_CHUNKS = 8;
+constexpr int HASH_GROUP_SIZE = HASH_CHUNK_SIZE * HASH_GROUP_CHUNKS;
+constexpr int HASH_TREE_MAX_DEPTH = 64;
+
+// 三个域分离 IV：基础 IV 分别异或 chunk/parent/root 固定常数
+const uint32_t HASH_IV_CHUNK[8] = {
+    0xF43E9FDE, 0xC42DD290, 0xCFF23312, 0xF9A23D0E,
+    0x4A8967EC, 0x579B45DD, 0x9A6813C0, 0x9952632C,
+};
+const uint32_t HASH_IV_PARENT[8] = {
+    0x4E368CEF, 0x3EC4A656, 0x2F77795C, 0xA63F867E,
+    0xF5076A5D, 0xB29A595C, 0x17AD2333, 0xB7AEA190,
+};
+const uint32_t HASH_IV_ROOT[8] = {
+    0x2F21C781, 0x83B7BDF2, 0x823A95BD, 0x91A6F956,
+    0x91A27BC8, 0x52793851, 0x20070C1E, 0xEEA7C40E,
+};
+
+struct HashNode {
+    uint32_t cv[8];
+    uint64_t start;
+    uint64_t count;
+};
+
 struct Hash {
-    uint32_t state[8];
-    uint8_t buf[32];
+    uint8_t buf[HASH_GROUP_SIZE];
     int bufLen;
-    uint64_t total;
+    uint64_t totalBytes;
+    uint64_t chunkIndex;
+    HashNode stack[HASH_TREE_MAX_DEPTH];
+    int stackLen;
 };
 
 void hashInit(Hash* h) {
-    std::memcpy(h->state, ARX_INIT_STATE, sizeof(ARX_INIT_STATE));
     h->bufLen = 0;
-    h->total = 0;
+    h->totalBytes = 0;
+    h->chunkIndex = 0;
+    h->stackLen = 0;
 }
 
-inline void arxCompressDispatch(uint32_t state[8], const uint8_t* block, bool last) {
-    arxCompress(state, block, last);
+static void hashCvToBytes(const uint32_t cv[8], uint8_t out[32], int off = 0) {
+    for (int i = 0; i < 8; i++) writeU32LE(out + off + i * 4, cv[i]);
 }
+
+// 一个 chunk 的链值：chunk 索引和字节长度异或进 chunk IV，数据按 64 字节块顺序压缩
+// 尾块补零
+static void hashChunkCV(const uint8_t* data, int len, uint64_t index, uint32_t out[8]) {
+    uint32_t st[8];
+    std::memcpy(st, HASH_IV_CHUNK, sizeof(st));
+    st[0] ^= (uint32_t)index;
+    st[1] ^= (uint32_t)(index >> 32);
+    st[2] ^= (uint32_t)len;
+    st[3] ^= (uint32_t)((uint64_t)len >> 32);
+
+    if (len == 0) {
+        uint8_t zero[64] = {0};
+        arxCompress(st, zero, true);
+        std::memcpy(out, st, sizeof(st));
+        return;
+    }
+
+    const int blocks = (len + 63) / 64;
+    for (int b = 0; b < blocks; b++) {
+        const int off = b * 64;
+        const bool last = (b + 1 == blocks);
+        if (off + 64 <= len) {
+            arxCompress(st, data + off, last);
+        } else {
+            // 尾块不足 64 字节的部分补零，真实长度已绑进 chunk IV
+            uint8_t tail[64] = {0};
+            std::memcpy(tail, data + off, len - off);
+            arxCompress(st, tail, last);
+        }
+    }
+    std::memcpy(out, st, sizeof(st));
+}
+
+// 4 个完整 chunk 并行算链值：每轮 4 条链共用一套 G/H Mix，轮密钥按链各自加载
+static void hashChunkCV4x(const uint8_t* data, uint64_t firstIndex, uint32_t cvs[4][8]) {
+    uint32_t stT[8][4];
+    for (int i = 0; i < 8; i++) {
+        for (int lane = 0; lane < 4; lane++) stT[i][lane] = HASH_IV_CHUNK[i];
+    }
+    // chunk 索引和长度异或进各自链的 chunk IV
+    for (int lane = 0; lane < 4; lane++) {
+        uint64_t index = firstIndex + (uint64_t)lane;
+        stT[0][lane] ^= (uint32_t)index;
+        stT[1][lane] ^= (uint32_t)(index >> 32);
+        stT[2][lane] ^= (uint32_t)HASH_CHUNK_SIZE;
+    }
+
+// 下一块白化字提前算，与当前块压缩错开；双缓冲用指针互换免去复制
+    const uint8_t* blk[4];
+    uint32_t wLoA[8][4], wHiA[8][4], wLoB[8][4], wHiB[8][4];
+    uint32_t (*wLo)[4] = wLoA;
+    uint32_t (*wHi)[4] = wHiA;
+    uint32_t (*wNextLo)[4] = wLoB;
+    uint32_t (*wNextHi)[4] = wHiB;
+    for (int lane = 0; lane < 4; lane++) {
+        blk[lane] = data + lane * HASH_CHUNK_SIZE;
+    }
+    hashKeyMap4x(blk, 0, wLo);
+    hashKeyMap4x(blk, 32, wHi);
+
+    for (int b = 0; b < HASH_CHUNK_SIZE / 64; b++) {
+        const bool last = (b == HASH_CHUNK_SIZE / 64 - 1);
+        if (!last) {
+            for (int lane = 0; lane < 4; lane++) {
+                blk[lane] = data + lane * HASH_CHUNK_SIZE + (b + 1) * 64;
+            }
+            hashKeyMap4x(blk, 0, wNextLo);
+            hashKeyMap4x(blk, 32, wNextHi);
+        }
+        arxCompress4xWithW(stT, wLo, wHi, last);
+        if (!last) {
+            uint32_t (*tmpLo)[4] = wLo;
+            uint32_t (*tmpHi)[4] = wHi;
+            wLo = wNextLo; wHi = wNextHi;
+            wNextLo = tmpLo; wNextHi = tmpHi;
+        }
+    }
+
+    for (int lane = 0; lane < 4; lane++) {
+        for (int i = 0; i < 8; i++) cvs[lane][i] = stT[i][lane];
+    }
+}
+
+// hashChunkCV8x 8 个完整 chunk 并行算链值：AVX2 走 8 链压缩，其余平台按两个 4 链半区或标量
+// data 覆盖连续 8 个 chunk（8 KiB）
+static void hashChunkCV8x(uint32_t cvs[8][8], const uint8_t* data, uint64_t firstIndex) {
+    // 状态按 [字][链] 布局，chunk 索引和长度异或进各自链的 chunk IV
+    uint32_t stW[8][8];
+    for (int i = 0; i < 8; i++) {
+        for (int lane = 0; lane < 8; lane++) stW[i][lane] = HASH_IV_CHUNK[i];
+    }
+    for (int lane = 0; lane < 8; lane++) {
+        uint64_t index = firstIndex + (uint64_t)lane;
+        stW[0][lane] ^= (uint32_t)index;
+        stW[1][lane] ^= (uint32_t)(index >> 32);
+        stW[2][lane] ^= (uint32_t)HASH_CHUNK_SIZE;
+    }
+
+    if (arxCompress8xAvx2(cvs, stW, data)) return;
+
+    // 无 AVX2：两个 4 链半区
+    uint32_t half[4][8];
+    hashChunkCV4x(data, firstIndex, half);
+    std::memcpy(&cvs[0][0], &half[0][0], sizeof(half));
+    hashChunkCV4x(data + 4 * HASH_CHUNK_SIZE, firstIndex + 4, half);
+    std::memcpy(&cvs[4][0], &half[0][0], sizeof(half));
+}
+
+// 父节点：左右链值拼成 64 字节块做域分离压缩，子树起点/块数异或进 parent IV
+static void hashParentCV(const uint32_t left[8], const uint32_t right[8],
+                         uint64_t start, uint64_t count, uint32_t out[8]) {
+    uint32_t st[8];
+    std::memcpy(st, HASH_IV_PARENT, sizeof(st));
+    st[0] ^= (uint32_t)start;
+    st[1] ^= (uint32_t)(start >> 32);
+    st[2] ^= (uint32_t)count;
+    st[3] ^= (uint32_t)(count >> 32);
+
+    uint8_t block[64];
+    hashCvToBytes(left, block, 0);
+    hashCvToBytes(right, block, 32);
+
+    arxCompress(st, block, true);
+    std::memcpy(out, st, sizeof(st));
+}
+
+// 4 对父节点批量合并：每对的左右链值拼成一个 64 字节块，4 条链同拍压缩
+static void hashParentCV4x(uint32_t out[4][8], const uint32_t lefts[4][8], const uint32_t rights[4][8],
+                           uint64_t firstStart, uint64_t count) {
+    uint32_t stT[8][4];
+    for (int i = 0; i < 4; i++) {
+        uint64_t start = firstStart + (uint64_t)(2 * i);
+        for (int j = 0; j < 8; j++) stT[j][i] = HASH_IV_PARENT[j];
+        stT[0][i] ^= (uint32_t)start;
+        stT[1][i] ^= (uint32_t)(start >> 32);
+        stT[2][i] ^= (uint32_t)count;
+        stT[3][i] ^= (uint32_t)(count >> 32);
+    }
+
+    uint8_t blocks[4][64];
+    for (int i = 0; i < 4; i++) {
+        hashCvToBytes(lefts[i], blocks[i], 0);
+        hashCvToBytes(rights[i], blocks[i], 32);
+    }
+
+    const uint8_t* bp[4] = { blocks[0], blocks[1], blocks[2], blocks[3] };
+    arxCompress4x(stT, bp, true);
+
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 8; j++) out[i][j] = stT[j][i];
+    }
+}
+
+// 压入一个 chunk 链值，凑满同高度的两棵子树就合并
+static void hashPushCV(Hash* h, const uint32_t cv[8], uint64_t start) {
+    HashNode node;
+    std::memcpy(node.cv, cv, sizeof(node.cv));
+    node.start = start;
+    node.count = 1;
+    h->stack[h->stackLen++] = node;
+
+    while (h->stackLen >= 2) {
+        HashNode& right = h->stack[h->stackLen - 1];
+        HashNode& left = h->stack[h->stackLen - 2];
+        if (left.count != right.count) break;
+
+        uint32_t parent[8];
+        hashParentCV(left.cv, right.cv, left.start, left.count + right.count, parent);
+        std::memcpy(left.cv, parent, sizeof(parent));
+        left.count += right.count;
+        h->stackLen--;
+    }
+}
+
+// 从栈顶向右折叠成根，再做根域分离（chunk 总数和总字节数异或进 root IV）
+static void hashTreeRoot(Hash* h, uint8_t out[32]) {
+    HashNode root = h->stack[--h->stackLen];
+    while (h->stackLen > 0) {
+        HashNode left = h->stack[--h->stackLen];
+        uint32_t parent[8];
+        hashParentCV(left.cv, root.cv, left.start, left.count + root.count, parent);
+        std::memcpy(root.cv, parent, sizeof(parent));
+        root.count += left.count;
+        root.start = left.start;
+    }
+
+    uint32_t st[8];
+    std::memcpy(st, HASH_IV_ROOT, sizeof(st));
+    st[0] ^= (uint32_t)h->chunkIndex;
+    st[1] ^= (uint32_t)(h->chunkIndex >> 32);
+    st[2] ^= (uint32_t)h->totalBytes;
+    st[3] ^= (uint32_t)(h->totalBytes >> 32);
+
+    // 根块 = 根链值 32 字节 + 32 字节零；零半的白化字是固定常量
+    uint8_t rootCv[64] = {0};
+    hashCvToBytes(root.cv, rootCv, 0);
+    arxCompress(st, rootCv, true);
+    hashCvToBytes(st, out, 0);
+}
+
+// hashPushNode 压入一个已完成子树节点，凑满同高度的两棵子树就合并
+static void hashPushNode(Hash* h, const HashNode& node) {
+    h->stack[h->stackLen++] = node;
+
+    while (h->stackLen >= 2) {
+        HashNode& right = h->stack[h->stackLen - 1];
+        HashNode& left = h->stack[h->stackLen - 2];
+        if (left.count != right.count) break;
+
+        uint32_t parent[8];
+        hashParentCV(left.cv, right.cv, left.start, left.count + right.count, parent);
+        std::memcpy(left.cv, parent, sizeof(parent));
+        left.count += right.count;
+        h->stackLen--;
+    }
+}
+
+// hashPushGroupCVs 在下方定义，hashAbsorbSlice 先用到
+static void hashPushGroupCVs(Hash* h, const uint32_t cvs[8][8]);
+
+// hashAbsorbSlice 吸收一组 8 个完整 chunk：栈顶子树块数足够时组内批量配对合并，否则逐 chunk 压栈
+static void hashAbsorbSlice(Hash* h, const uint8_t* data) {
+    uint32_t cvs[8][8];
+    hashChunkCV8x(cvs, data, h->chunkIndex);
+    hashPushGroupCVs(h, cvs);
+    h->chunkIndex += HASH_GROUP_CHUNKS;
+}
+
+// hashPushGroupCVs 压入一组链值：栈顶子树块数足够时组内批量合并成父节点，否则退回逐 chunk 压栈保持树形状一致
+static void hashPushGroupCVs(Hash* h, const uint32_t cvs[8][8]) {
+    uint64_t firstStart = h->chunkIndex;
+    if (h->stackLen > 0 && h->stack[h->stackLen - 1].count < (uint64_t)HASH_GROUP_CHUNKS) {
+        for (int lane = 0; lane < 8; lane++) {
+            hashPushCV(h, cvs[lane], firstStart + (uint64_t)lane);
+        }
+        return;
+    }
+
+    uint32_t lefts[4][8], rights[4][8];
+    for (int i = 0; i < 4; i++) {
+        std::memcpy(lefts[i], cvs[2 * i], sizeof(lefts[i]));
+        std::memcpy(rights[i], cvs[2 * i + 1], sizeof(rights[i]));
+    }
+    uint32_t parents[4][8];
+    hashParentCV4x(parents, lefts, rights, firstStart, 2);
+    for (int i = 0; i < 4; i++) {
+        HashNode node;
+        std::memcpy(node.cv, parents[i], sizeof(node.cv));
+        node.start = firstStart + (uint64_t)(2 * i);
+        node.count = 2;
+        hashPushNode(h, node);
+    }
+}
+
+// hashPushGroupCVs4 压入 4 个链值：栈顶子树块数不小于 4 时 2 对批量合并，否则逐 chunk 压栈
+static void hashPushGroupCVs4(Hash* h, const uint32_t cvs[4][8]) {
+    uint64_t firstStart = h->chunkIndex;
+    if (h->stackLen > 0 && h->stack[h->stackLen - 1].count < 4) {
+        for (int lane = 0; lane < 4; lane++) {
+            hashPushCV(h, cvs[lane], firstStart + (uint64_t)lane);
+        }
+        return;
+    }
+
+    uint32_t lefts[4][8], rights[4][8];
+    for (int i = 0; i < 4; i++) {
+        std::memcpy(lefts[i], cvs[i & 1 ? 2 : 0], sizeof(lefts[i]));
+        std::memcpy(rights[i], cvs[i & 1 ? 3 : 1], sizeof(rights[i]));
+    }
+    uint32_t parents[4][8];
+    hashParentCV4x(parents, lefts, rights, firstStart, 2);
+    for (int i = 0; i < 2; i++) {
+        HashNode node;
+        std::memcpy(node.cv, parents[i], sizeof(node.cv));
+        node.start = firstStart + (uint64_t)(2 * i);
+        node.count = 2;
+        hashPushNode(h, node);
+    }
+}
+
+// 并行批次达到这么多组（4KiB）才值得跨线程分发，小批次同步开销超过收益
+constexpr int HASH_MIN_GROUPS_FOR_PARALLEL = 16;
+
+// 并行吸收多组哈希数据，实现在 ParallelPool 之后（要用线程池）
+static void hashAbsorbGroupsParallel(Hash* h, const std::vector<const uint8_t*>& groups);
 
 void hashWrite(Hash* h, const uint8_t* data, int len) {
-    // len 为负会变成巨大的 memcpy 拷贝量，先挡掉
+    // 负数长度在下面会变成负的拷贝量，memcpy 收到巨大 size_t 直接踩内存，先挡掉
     if (len <= 0) return;
-    h->total += (uint64_t)len;
-    // 先把缓冲区填满
+    h->totalBytes += (uint64_t)len;
+
+    // 缓冲区有残留先补成一组；拼满立即吸收，后面还要复用缓冲区装尾部零头
     if (h->bufLen > 0) {
-        int copied = 32 - h->bufLen;
-        if (copied > len) copied = len;
-        std::memcpy(h->buf + h->bufLen, data, copied);
-        h->bufLen += copied;
-        data += copied;
-        len -= copied;
-        if (h->bufLen < 32) return;
-        arxCompressDispatch(h->state, h->buf, false);
-        h->bufLen = 0;
+        int space = HASH_GROUP_SIZE - h->bufLen;
+        int take = len < space ? len : space;
+        std::memcpy(h->buf + h->bufLen, data, take);
+        h->bufLen += take;
+        data += take;
+        len -= take;
+        if (h->bufLen == HASH_GROUP_SIZE) {
+            hashAbsorbSlice(h, h->buf);
+            h->bufLen = 0;
+        }
     }
-    // 整块批量压缩
-    while (len >= 32) {
-        arxCompressDispatch(h->state, data, false);
-        data += 32;
-        len -= 32;
+
+    // 对齐部分逐组直接引用 data 攒批，攒够并行门槛一次性跨线程分发；
+    std::vector<const uint8_t*> groups;
+    while (len >= HASH_GROUP_SIZE) {
+        groups.push_back(data);
+        data += HASH_GROUP_SIZE;
+        len -= HASH_GROUP_SIZE;
+
+        // 单次 write 攒组上限：超过就先吸收，防止大块输入时组列表无限涨
+        if ((int)groups.size() >= HASH_MIN_GROUPS_FOR_PARALLEL * HASH_GROUP_CHUNKS) {
+            hashAbsorbGroupsParallel(h, groups);
+            groups.clear();
+        }
     }
-    // 尾部存到缓冲区
+
+    // 尾部零头进缓冲区；输入耗尽且缓冲区有残留时保持原样不动
     if (len > 0) {
         std::memcpy(h->buf, data, len);
         h->bufLen = len;
     }
+
+    if ((int)groups.size() >= HASH_MIN_GROUPS_FOR_PARALLEL) {
+        hashAbsorbGroupsParallel(h, groups);
+    } else {
+        for (const uint8_t* group : groups) {
+            hashAbsorbSlice(h, group);
+        }
+    }
 }
 
-// 算最终摘要，注意长度域是小端，跟标准 SHA-256 不一样
-void hashSum(Hash* h, uint8_t out[32]) {
-    uint32_t state[8];
-    std::memcpy(state, h->state, sizeof(state));
-
-    int dataLen = h->bufLen;
-    int padNeed = 32 - dataLen % 32;
-    if (padNeed < 9) padNeed += 32;  // 至少要放 1 字节 0x80 + 8 字节长度
-
-    uint8_t padded[64] = {0};
-    std::memcpy(padded, h->buf, dataLen);
-    padded[dataLen] = 0x80;
-    // 比特长度，小端
-    writeU64LE(padded + dataLen + padNeed - 8, h->total * 8);
-
-    int totalBlockBytes = dataLen + padNeed;
-    for (int i = 0; i < totalBlockBytes; i += 32) {
-        // 最后一个填充块带封口标志
-        bool last = (i + 32 >= totalBlockBytes);
-        arxCompressDispatch(state, padded + i, last);
+// 算最终摘要：处理缓冲区剩余 chunk，折叠树，输出 32 字节
+void hashSum(const Hash* input, uint8_t out[32]) {
+    // 只复制在用的部分：整块拷贝会把 buf 尾部和 stack 空槽里没写过的字节一起读出来
+    Hash h;
+    h.bufLen = input->bufLen;
+    h.totalBytes = input->totalBytes;
+    h.chunkIndex = input->chunkIndex;
+    h.stackLen = input->stackLen;
+    if (h.bufLen > 0) {
+        std::memcpy(h.buf, input->buf, (size_t)h.bufLen);
+    }
+    if (h.stackLen > 0) {
+        std::memcpy(h.stack, input->stack, (size_t)h.stackLen * sizeof(HashNode));
     }
 
-    for (int i = 0; i < 8; i++) {
-        writeU32LE(out + i * 4, state[i]);
+// 缓冲区里的完整 chunk 每 4 个一批并行算链值（余 1-3 个串行）
+    int off = 0;
+    while (h.bufLen - off >= 4 * HASH_CHUNK_SIZE) {
+        uint32_t cvs[4][8];
+        hashChunkCV4x(h.buf + off, h.chunkIndex, cvs);
+        hashPushGroupCVs4(&h, cvs);
+        h.chunkIndex += 4;
+        off += 4 * HASH_CHUNK_SIZE;
     }
+
+    while (h.bufLen - off >= HASH_CHUNK_SIZE) {
+        uint32_t cv[8];
+        hashChunkCV(h.buf + off, HASH_CHUNK_SIZE, h.chunkIndex, cv);
+        hashPushCV(&h, cv, h.chunkIndex);
+        h.chunkIndex++;
+        off += HASH_CHUNK_SIZE;
+    }
+
+    if (off < h.bufLen) {
+        uint32_t cv[8];
+        hashChunkCV(h.buf + off, h.bufLen - off, h.chunkIndex, cv);
+        hashPushCV(&h, cv, h.chunkIndex);
+        h.chunkIndex++;
+    } else if (h.chunkIndex == 0) {
+        // 空输入也占一个长度 0 的 chunk
+        uint32_t cv[8];
+        hashChunkCV(nullptr, 0, 0, cv);
+        hashPushCV(&h, cv, 0);
+        h.chunkIndex = 1;
+    }
+
+    hashTreeRoot(&h, out);
 }
 
 // HMAC
@@ -516,122 +780,64 @@ void hashWrite64(Hash* h, const uint8_t* data, int64_t len) {
     }
 }
 
-// HMAC 用两把密钥哈希：inner 异或 ipad，outer 异或 opad
-void hmacCompute(const uint8_t* key, int keyLen, const uint8_t* data, int64_t dataLen, uint8_t out[32]) {
-    uint8_t k[32] = {0};
-    if (keyLen > 32) {
-        // 密钥超过 32 字节就先哈希
+// HMAC 密钥规范化：超过压缩块长先哈希，再右侧补零到 64 字节
+static void hmacLoadKey(const uint8_t* key, int keyLen, uint8_t k[HASH_BLOCK_SIZE]) {
+    if (keyLen > HASH_BLOCK_SIZE) {
         Hash kh;
         hashInit(&kh);
         hashWrite(&kh, key, keyLen);
         hashSum(&kh, k);
-    } else {
+    } else if (keyLen > 0) {
         std::memcpy(k, key, keyLen);
     }
+}
 
-    uint8_t ipad[32], opad[32];
-    for (int i = 0; i < 32; i++) {
+// 标准 RFC 2104 HMAC：inner 先压 (K⊕ipad) 整块再压消息，outer 先压 (K⊕opad) 整块再压 inner 摘要
+void hmacCompute(const uint8_t* key, int keyLen, const uint8_t* data, int64_t dataLen, uint8_t out[32]) {
+    uint8_t k[HASH_BLOCK_SIZE] = {0};
+    hmacLoadKey(key, keyLen, k);
+
+    uint8_t ipad[HASH_BLOCK_SIZE], opad[HASH_BLOCK_SIZE];
+    for (int i = 0; i < HASH_BLOCK_SIZE; i++) {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5C;
     }
 
-    // inner: ipad 异或到初始状态，再写 data
+    // inner: H((K⊕ipad) || data)，ipad 块作为第一条消息进压缩函数
     Hash innerH;
     hashInit(&innerH);
-    for (int i = 0; i < 8; i++) innerH.state[i] ^= readU32LE(ipad + i * 4);
+    hashWrite(&innerH, ipad, HASH_BLOCK_SIZE);
     hashWrite64(&innerH, data, dataLen);
     uint8_t innerHash[32];
     hashSum(&innerH, innerHash);
 
-    // outer: opad 异或到初始状态，再写 innerHash
+    // outer: H((K⊕opad) || innerHash)，opad 块作为第一条消息进压缩函数
     Hash outerH;
     hashInit(&outerH);
-    for (int i = 0; i < 8; i++) outerH.state[i] ^= readU32LE(opad + i * 4);
+    hashWrite(&outerH, opad, HASH_BLOCK_SIZE);
     hashWrite(&outerH, innerHash, 32);
     hashSum(&outerH, out);
 }
 
-// 4 条链并行 HMAC：消息各 32 字节、密钥相同
-void hmacBlock4x(const uint8_t* key, int keyLen, const uint8_t* msg[4], uint8_t out[4][32]) {
-    uint8_t k[32] = {0};
-    if (keyLen > 32) {
-        Hash kh;
-        hashInit(&kh);
-        hashWrite(&kh, key, keyLen);
-        hashSum(&kh, k);
-    } else {
-        std::memcpy(k, key, keyLen);
-    }
 
-    uint8_t ipad[32], opad[32];
-    for (int i = 0; i < 32; i++) {
-        ipad[i] = k[i] ^ 0x36;
-        opad[i] = k[i] ^ 0x5C;
-    }
-
-    // stT[k][i] = 链 i 的 s_k，保持状态字序
-    uint32_t stT[8][4];
-    // inner 初始状态（4 链相同）
-    for (int j = 0; j < 8; j++) {
-        uint32_t iv = ARX_INIT_STATE[j] ^ readU32LE(ipad + j * 4);
-        for (int i = 0; i < 4; i++) stT[j][i] = iv;
-    }
-    // 压缩 32 字节消息（4 链并行）
-    arxCompress4xSSE2(stT, msg, false);
-
-    // 补丁块：dataLen=32，padNeed=32，内容 = 0x80 | 0x00*23 | le64(32*8)
-    uint8_t pad[32] = {0};
-    pad[0] = 0x80;
-    writeU64LE(pad + 24, 32 * 8);
-    const uint8_t* pads[4] = { pad, pad, pad, pad };
-    arxCompress4xSSE2(stT, pads, true);
-
-    // innerHash：状态字序 → 链序
-    uint8_t innerHash[4][32];
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 8; j++) writeU32LE(innerHash[i] + j * 4, stT[j][i]);
-    }
-
-    // outer 初始状态
-    for (int j = 0; j < 8; j++) {
-        uint32_t ov = ARX_INIT_STATE[j] ^ readU32LE(opad + j * 4);
-        for (int i = 0; i < 4; i++) stT[j][i] = ov;
-    }
-    // 压缩 innerHash（4 链并行）+ 补丁块（total 同为 32）
-    const uint8_t* ih[4] = { innerHash[0], innerHash[1], innerHash[2], innerHash[3] };
-    arxCompress4xSSE2(stT, ih, false);
-    arxCompress4xSSE2(stT, pads, true);
-
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 8; j++) writeU32LE(out[i] + j * 4, stT[j][i]);
-    }
-}
-
-// HMAC 增量更新上下文
+// HMAC 增量更新上下文，省得拼接大缓冲
 struct HMACCtx {
     Hash inner;
-    uint8_t opad[32];
+    uint8_t opad[HASH_BLOCK_SIZE];
 };
 
 void hmacInit(HMACCtx* ctx, const uint8_t* key, int keyLen) {
-    uint8_t k[32] = {0};
-    if (keyLen > 32) {
-        Hash kh;
-        hashInit(&kh);
-        hashWrite(&kh, key, keyLen);
-        hashSum(&kh, k);
-    } else {
-        std::memcpy(k, key, keyLen);
-    }
+    uint8_t k[HASH_BLOCK_SIZE] = {0};
+    hmacLoadKey(key, keyLen, k);
 
-    uint8_t ipad[32];
-    for (int i = 0; i < 32; i++) {
+    uint8_t ipad[HASH_BLOCK_SIZE];
+    for (int i = 0; i < HASH_BLOCK_SIZE; i++) {
         ipad[i] = k[i] ^ 0x36;
         ctx->opad[i] = k[i] ^ 0x5C;
     }
 
     hashInit(&ctx->inner);
-    for (int i = 0; i < 8; i++) ctx->inner.state[i] ^= readU32LE(ipad + i * 4);
+    hashWrite(&ctx->inner, ipad, HASH_BLOCK_SIZE);   // ipad 块作为第一条消息进压缩函数
 }
 
 inline void hmacWrite(HMACCtx* ctx, const uint8_t* data, int len) {
@@ -644,7 +850,7 @@ void hmacFinal(HMACCtx* ctx, uint8_t out[32]) {
 
     Hash outerH;
     hashInit(&outerH);
-    for (int i = 0; i < 8; i++) outerH.state[i] ^= readU32LE(ctx->opad + i * 4);
+    hashWrite(&outerH, ctx->opad, HASH_BLOCK_SIZE);   // opad 块作为第一条消息进压缩函数
     hashWrite(&outerH, innerHash, 32);
     hashSum(&outerH, out);
 }
@@ -681,7 +887,9 @@ bool hkdfExpand(const uint8_t prk[32], const uint8_t* info, int infoLen, int len
             std::memcpy(innerBuf.get(), prev, prevLen);
             innerLen = prevLen;
         }
-        std::memcpy(innerBuf.get() + innerLen, info, infoLen);
+        if (infoLen > 0) {
+            std::memcpy(innerBuf.get() + innerLen, info, infoLen);
+        }
         innerLen += infoLen;
         innerBuf[innerLen++] = counter;
 
@@ -699,7 +907,7 @@ bool hkdfExpand(const uint8_t prk[32], const uint8_t* info, int infoLen, int len
 
 // CTR 模式
 
-// 根据数据量算 worker 数量
+// 根据数据量算 worker 数量，从 GO bastion.go 移植
 inline int getOptimalWorkerCount(int dataSize) {
     unsigned cpuCount = std::thread::hardware_concurrency();
     if (cpuCount == 0) cpuCount = 1;
@@ -708,13 +916,15 @@ inline int getOptimalWorkerCount(int dataSize) {
     if (blocks < (int)cpuCount * MIN_BLOCKS_PER_WORKER) {
         int w = blocks / MIN_BLOCKS_PER_WORKER;
         if (w < 1) w = 1;
+        // 核心数多于上限时这里的 w 可能大于 MAX_WORKERS，夹回去，调用方按 worker 数索引固定长度数组才不会越界
+        if (w > MAX_WORKERS) w = MAX_WORKERS;
         return w;
     }
     if ((int)cpuCount > MAX_WORKERS) return MAX_WORKERS;
     return (int)cpuCount;
 }
 
-// 常驻并行池：后台线程第一次用到时才创建，最多 MAX_WORKERS 个，析构时唤醒并收掉
+// 常驻并行池：线程首次用到时创建，最多 MAX_WORKERS 个，析构时收掉全部后台线程
 class ParallelPool {
 public:
     // 进程内唯一实例，函数内静态对象保证只构造一次
@@ -723,7 +933,8 @@ public:
         return pool;
     }
 
-    // 把作业切成 taskCount 个任务并行跑完再返回；fn 会被多个线程同时调用，各任务不能有依赖
+    // 把作业切成 taskCount 个任务并行跑完再返回
+    // fn 会被多个线程同时调用，各任务之间不能有先后依赖
     void run(int taskCount, const std::function<void(int)>& fn) {
         if (taskCount <= 0) return;
         // 单任务，或者后台线程一个都没起来，当前线程自己跑完
@@ -748,7 +959,7 @@ public:
         // 等后台线程把剩下的任务清空
         std::unique_lock<std::mutex> lk(m_mtx);
         m_cvDone.wait(lk, [&job] { return job->done.load(std::memory_order_acquire) >= job->taskCount; });
-        // 从队列里摘掉自己的作业，不影响后面提交的作业
+        // 自己的作业已经完工，从队列里摘掉，不影响后面提交的作业
         for (size_t i = 0; i < m_jobs.size(); i++) {
             if (m_jobs[i] == job) {
                 m_jobs.erase(m_jobs.begin() + i);
@@ -799,12 +1010,13 @@ private:
                 m_workers.emplace_back([this] { workerLoop(); });
             }
         } catch (...) {
-            // 线程创建失败就少起几个，剩下的任务调用线程自己扛
+            // 线程创建失败就少起几个，能起多少算多少，剩下的任务调用线程自己扛
         }
         return !m_workers.empty();
     }
 
-    // 干完任务记数，最后一个干完的持锁叫醒等待方（锁外唤醒有漏醒风险）
+    // 干一个任务并记数，最后一个干完的负责叫醒等待方
+    // 唤醒必须在持锁状态下发出：等待方是先持锁查谓词再睡，锁外唤醒会有漏醒风险
     void runTask(Job* job, int idx) {
         (*job->fn)(idx);
         if (job->done.fetch_add(1, std::memory_order_acq_rel) + 1 >= job->taskCount) {
@@ -870,7 +1082,65 @@ inline void parallelFor(int taskCount, const std::function<void(int)>& fn) {
     ParallelPool::instance().run(taskCount, fn);
 }
 
-// 多核并行 CTR：数据按块分给 worker，每个 worker 独立计数器初值，区间不重叠；roundKeys 跨线程只读
+// hashAbsorbGroupsParallel 并行处理 chunkIndex 起连续组的组序列；每段必须覆盖 2 的幂个组，
+// 段先在 worker 本地折叠出单根再按段顺序 push，树形状与逐 chunk 串行一致；余数组当前线程串行处理
+static void hashAbsorbGroupsParallel(Hash* h, const std::vector<const uint8_t*>& groups) {
+    if (groups.empty()) return;
+    uint64_t baseIndex = h->chunkIndex;
+
+// 段长（gpw × 每组 chunk 数）必须不超过栈顶子树块数，栈顶块数不足一组时整批退回串行
+    uint64_t topCount = ~uint64_t(0); // 空栈视为无约束
+    if (h->stackLen > 0) {
+        topCount = h->stack[h->stackLen - 1].count;
+    }
+    uint64_t maxGpw = topCount / (uint64_t)HASH_GROUP_CHUNKS;
+    if (maxGpw == 0) {
+        for (const uint8_t* group : groups) {
+            hashAbsorbSlice(h, group);
+        }
+        return;
+    }
+
+    int spawned = getOptimalWorkerCount((int)(groups.size() * HASH_GROUP_SIZE));
+    size_t gpw = 1;
+    while (gpw * 2 <= groups.size() && groups.size() / gpw > (size_t)spawned && gpw * 2 <= maxGpw) {
+        gpw *= 2;
+    }
+    size_t fullGroups = groups.size() / gpw * gpw;
+
+    if (fullGroups > 0) {
+        size_t segments = fullGroups / gpw;
+        std::vector<HashNode> roots(segments);
+        ParallelPool::instance().run((int)segments, [&](int s) {
+            size_t first = (size_t)s * gpw;
+            Hash local;
+            hashInit(&local);
+            local.chunkIndex = baseIndex + (uint64_t)first * HASH_GROUP_CHUNKS;
+            for (size_t g = first; g < first + gpw; g++) {
+                uint32_t cvs[8][8];
+                hashChunkCV8x(cvs, groups[g], local.chunkIndex);
+                for (int lane = 0; lane < 8; lane++) {
+                    hashPushCV(&local, cvs[lane], local.chunkIndex + (uint64_t)lane);
+                }
+                local.chunkIndex += HASH_GROUP_CHUNKS;
+            }
+            roots[s] = local.stack[0];
+        });
+
+        for (const HashNode& node : roots) {
+            hashPushNode(h, node);
+        }
+        h->chunkIndex = baseIndex + (uint64_t)fullGroups * HASH_GROUP_CHUNKS;
+    }
+
+    // 余数组走原串行路径
+    for (size_t g = fullGroups; g < groups.size(); g++) {
+        hashAbsorbSlice(h, groups[g]);
+    }
+}
+
+// 多核并行 CTR，从 GO bastion.go 移植
+// 数据按块分给 worker，每个 worker 独立计数器初值，区间不重叠；BlockCipher 跨线程只读
 inline void ctrCryptParallel(const BlockCipher& c, const uint8_t* counter,
                              const uint8_t* in, uint8_t* out, int len) {
     int workers = getOptimalWorkerCount(len);
@@ -896,6 +1166,7 @@ inline void ctrCryptParallel(const BlockCipher& c, const uint8_t* counter,
 
         int startOff = startBlock * 32;
         int endOff = endBlock * 32;
+        // g_simdLevel 全局 const，跨线程只读，worker 内按 SIMD 级别分发
         encryptBlocksDispatched(c, workerCtr, in + startOff, out + startOff, endOff - startOff);
     });
 }
@@ -931,18 +1202,19 @@ void ctrCrypt(const BlockCipher& c, const uint8_t* counter, const uint8_t* in, u
 
 // CBC 模式
 
-// CBC 加密内存版，串行依赖每块依赖前一块密文，不能并行；prev 用寄存器，直接调 encryptBlockInline
+// CBC 加密内存版，串行依赖每块依赖前一块密文不能并行；prev 用 uint32 寄存器，直接调 encryptBlockInline
 bool cbcEncryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* plaintext, int plaintextLen,
-                      uint8_t* out, int* outLen) {
+                      uint8_t* out, int64_t* outLen) {
     int fullBlocks = plaintextLen / 32;
     int lastLen = plaintextLen - fullBlocks * 32;
 
+    // prev 用 uint32 寄存器存上一块密文，省掉指针解引用
     uint32_t p0 = readU32LE(iv), p1 = readU32LE(iv + 4);
     uint32_t p2 = readU32LE(iv + 8), p3 = readU32LE(iv + 12);
     uint32_t p4 = readU32LE(iv + 16), p5 = readU32LE(iv + 20);
     uint32_t p6 = readU32LE(iv + 24), p7 = readU32LE(iv + 28);
 
-    // 完整块：P XOR prev -> E -> out
+    // 完整块：P XOR prev -> E -> out，密文直接更新 prev 寄存器
     for (int b = 0; b < fullBlocks; b++) {
         const uint8_t* pt = plaintext + b * 32;
         uint32_t s0 = readU32LE(pt)      ^ p0;
@@ -968,7 +1240,10 @@ bool cbcEncryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* pl
     // 最后一块带 PKCS#7 填充，空数据也要补一个完整块
     int padLen = 32 - lastLen;
     uint8_t last[32];
-    std::memcpy(last, plaintext + fullBlocks * 32, lastLen);
+    // 空明文允许传空指针，长度为 0 时不能对空指针做指针运算和 memcpy
+    if (lastLen > 0) {
+        std::memcpy(last, plaintext + fullBlocks * 32, lastLen);
+    }
     for (int i = lastLen; i < 32; i++) last[i] = (uint8_t)padLen;
     uint32_t s0 = readU32LE(last)      ^ p0;
     uint32_t s1 = readU32LE(last + 4)  ^ p1;
@@ -989,13 +1264,15 @@ bool cbcEncryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* pl
     writeU32LE(ct + 24, s6);
     writeU32LE(ct + 28, s7);
 
-    *outLen = (fullBlocks + 1) * 32;
+    // 明文字节数接近 INT_MAX 时 (fullBlocks + 1) * 32 会溢出 int，这里用 int64 算
+    *outLen = ((int64_t)fullBlocks + 1) * 32;
     return true;
 }
 
-// CBC 解密内存版，常量时间校验填充；P[i] = D(C[i]) XOR C[i-1]，各 worker 独立可并行
+// CBC 解密内存版，常量时间校验填充
+// 解密 + XOR prev 合并到批量函数，各 worker 独立可并行
 bool cbcDecryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* ciphertext, int ciphertextLen,
-                      uint8_t* out, int* outLen) {
+                      uint8_t* out, int64_t* outLen) {
     if (ciphertextLen == 0 || ciphertextLen % 32 != 0) return false;
     int blocks = ciphertextLen / 32;
 
@@ -1004,10 +1281,12 @@ bool cbcDecryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* ci
         int workers = getOptimalWorkerCount(ciphertextLen);
         if (workers > 1) {
             int blocksPerWorker = (blocks + workers - 1) / workers;
-            // prev 快照必须在任务开跑前全部拿到：in == out 时任务会就地覆盖密文
+// 每段 prev 先在主线程全部快照好：in == out 时任务会就地覆盖密文
             std::array<std::array<uint8_t, 32>, MAX_WORKERS> prevSnaps;
             for (int w = 0; w < workers; w++) {
                 int startBlock = w * blocksPerWorker;
+                // 起点已经越过块数时该 worker 不干活，快照里的前一块密文也就不存在
+                if (startBlock >= blocks) break;
                 if (startBlock == 0) {
                     std::memcpy(prevSnaps[w].data(), iv, 32);
                 } else {
@@ -1050,14 +1329,14 @@ bool cbcDecryptBuffer(const BlockCipher& c, const uint8_t* iv, const uint8_t* ci
 // XTS 模式
 
 // XTS 密文窃取，处理最后不完整块。tweak 是最后一个完整块的 tweak
-void xtsCiphertextSteal(const BlockCipher& c1, uint8_t* out, int fullBlocks, int partial,
-                        uint8_t* tweak, bool encrypt) {
+void xtsCiphertextSteal(const BlockCipher& c1, const uint8_t* in, uint8_t* out,
+                        int fullBlocks, int partial, uint8_t* tweak, bool encrypt) {
     int prevOff = (fullBlocks - 1) * 32;  // 倒数第二个完整块
     int lastOff = fullBlocks * 32;        // 最后不完整块的偏移
 
     uint8_t Ppartial[32] = {0}, Pprev[32], CC[32], PP[32];
-    std::memcpy(Ppartial, out + lastOff, partial);
-    std::memcpy(Pprev, out + prevOff, 32);
+    std::memcpy(Ppartial, in + lastOff, partial);
+    std::memcpy(Pprev, in + prevOff, 32);
 
     if (encrypt) {
         // 加密倒数第二块得 CC，CC 前 m 字节当最后一块密文
@@ -1081,10 +1360,10 @@ void xtsCiphertextSteal(const BlockCipher& c1, uint8_t* out, int fullBlocks, int
         gfMul2_256(tweakN1);
 
         uint8_t Cpartial[32] = {0};
-        std::memcpy(Cpartial, out + lastOff, partial);
+        std::memcpy(Cpartial, in + lastOff, partial);
 
         // 解密倒数第二块（用 tweakN1），PP 尾部 m 字节是原明文尾部
-        std::memcpy(PP, out + prevOff, 32);
+        std::memcpy(PP, in + prevOff, 32);
         xorBlock32(PP, tweakN1);
         blockDecrypt(PP, PP, c1);
         xorBlock32(PP, tweakN1);
@@ -1101,10 +1380,9 @@ void xtsCiphertextSteal(const BlockCipher& c1, uint8_t* out, int fullBlocks, int
 }
 
 // XTS 处理，支持密文窃取和多核并行
+// data 与 out 可以相同
 void xtsProcess(const BlockCipher& c1, const BlockCipher& c2, const uint8_t* data, int len,
                 uint64_t sector, bool encrypt, uint8_t* out) {
-    std::memcpy(out, data, len);
-
     // tweak = E_key2(sector 小端填充 32 字节)
     uint8_t tweak[32] = {0};
     writeU64LE(tweak + 24, sector);
@@ -1113,7 +1391,7 @@ void xtsProcess(const BlockCipher& c1, const BlockCipher& c2, const uint8_t* dat
     int fullBlocks = len / 32;
     int partial = len % 32;
     int processBlocks = fullBlocks;
-    if (partial > 0) processBlocks = fullBlocks - 1;  // 留一块做密文窃取
+    if (partial > 0 && fullBlocks > 0) processBlocks = fullBlocks - 1;  // 留一块做密文窃取
 
     // 大数据量多核，每个 worker 处理一段连续块，独立 tweak 链
     if (processBlocks * 32 >= PARALLEL_THRESHOLD) {
@@ -1137,8 +1415,8 @@ void xtsProcess(const BlockCipher& c1, const BlockCipher& c2, const uint8_t* dat
                 int endBlock = startBlock + blocksPerWorker;
                 if (endBlock > processBlocks) endBlock = processBlocks;
                 bool isLast = (endBlock == processBlocks);
-                xtsProcessSegment(c1, startTweaks[w].data(), out + startBlock * 32,
-                                  endBlock - startBlock, encrypt,
+                xtsProcessSegment(c1, startTweaks[w].data(), data + startBlock * 32,
+                                  out + startBlock * 32, endBlock - startBlock, encrypt,
                                   isLast ? finalTweaks[w].data() : nullptr);
             });
 
@@ -1147,7 +1425,7 @@ void xtsProcess(const BlockCipher& c1, const BlockCipher& c2, const uint8_t* dat
             std::memcpy(tweak, finalTweaks[lastSeg].data(), 32);
 
             if (partial > 0 && fullBlocks >= 1) {
-                xtsCiphertextSteal(c1, out, fullBlocks, partial, tweak, encrypt);
+                xtsCiphertextSteal(c1, data, out, fullBlocks, partial, tweak, encrypt);
             }
             return;
         }
@@ -1155,12 +1433,12 @@ void xtsProcess(const BlockCipher& c1, const BlockCipher& c2, const uint8_t* dat
 
     // 小数据量单线程处理
     uint8_t finalTweak[32];
-    xtsProcessSegment(c1, tweak, out, processBlocks, encrypt, finalTweak);
+    xtsProcessSegment(c1, tweak, data, out, processBlocks, encrypt, finalTweak);
     std::memcpy(tweak, finalTweak, 32);
 
     // 密文窃取收尾
     if (partial > 0 && fullBlocks >= 1) {
-        xtsCiphertextSteal(c1, out, fullBlocks, partial, tweak, encrypt);
+        xtsCiphertextSteal(c1, data, out, fullBlocks, partial, tweak, encrypt);
     }
 }
 
@@ -1176,6 +1454,7 @@ void deriveAEADKeys(const uint8_t* master, int masterLen, const uint8_t* nonce, 
 }
 
 // 算认证标签：HMAC(macKey, aad || ct || le64(aadLen) || le64(ctLen))，取前 16 字节
+// 流式处理，分阶段写 HMAC，不分配大缓冲
 void aeadComputeTag(const uint8_t macKey[32], const uint8_t* aad, int aadLen,
                     const uint8_t* ct, int ctLen, uint8_t tag[16]) {
     HMACCtx hmac;
@@ -1203,19 +1482,325 @@ bool constantTimeCompare(const uint8_t* a, const uint8_t* b, int len) {
 // 安全清零：优先平台保证不被优化掉的清零 API，最后回退 volatile 逐字节写
 void secureZero(void* ptr, size_t len) {
 #if defined(_WIN32)
+    // Windows：SecureZeroMemory 由系统保证写入不会被编译器优化掉
     SecureZeroMemory(ptr, len);
 #elif defined(__STDC_LIB_EXT1__) && __STDC_LIB_EXT1__ >= 201112L
+    // C11 附录 K 的 memset_s，写入不会被编译器优化掉
     memset_s(ptr, len, 0, len);
 #elif defined(BASTION_HAVE_EXPLICIT_BZERO)
+    // glibc 2.25+ / BSD 的 explicit_bzero，写入不会被编译器优化掉
     explicit_bzero(ptr, len);
 #else
-    // volatile 阻止编译器把死存储优化掉
+    // 兜底：volatile 指针阻止编译器把死存储优化掉
     volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
     while (len--) *p++ = 0;
 #endif
 }
 
 } // namespace
+
+// 轻量密钥映射（全局命名空间，供 Bastion_simd.cpp 的 4 链并行版逐链调用）
+// 8 个消息字映射成 8 个白化字，成本远低于完整密钥扩展
+void hashKeyMap(uint32_t out[8], const uint32_t m[8]) {
+    uint32_t w[8];
+    for (int i = 0; i < 8; i++) w[i] = m[i];
+
+    // 4 次圆周平移，让每个消息字的影响扩散到全部 8 个白化字
+    for (int k = 0; k < 4; k++) {
+        uint32_t temp = w[7];
+        for (int i = 7; i > 0; i--) {
+            temp = w[i - 1] ^ xmxFinalize(temp);
+            w[i - 1] ^= temp;
+        }
+        w[7] ^= xmxFinalize(temp);
+        // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+        w[3] = sboxWordApply32(w[3]);
+        w[6] = sboxWordApply32(w[6]);
+    }
+    for (int i = 0; i < 8; i++) out[i] = w[i];
+}
+
+// 哈希压缩（全局命名空间，供 Bastion_simd.cpp 的并行版逐链调用）
+// 64 字节块的前半块进前 8 轮、后半块进后 8 轮，链值（末块加封口常数）每轮吸收白化字加密后前馈
+void arxCompress(uint32_t* state, const uint8_t* block, bool last) {
+    uint32_t mlo[8], mhi[8];
+    for (int i = 0; i < 8; i++) {
+        mlo[i] = readU32LE(block + i * 4);
+        mhi[i] = readU32LE(block + 32 + i * 4);
+    }
+
+    // 两半消息各自映射成 8 个白化字，分别作为前 8 轮与后 8 轮的密钥材料
+    uint32_t wlo[8], whi[8];
+    hashKeyMap(wlo, mlo);
+    hashKeyMap(whi, mhi);
+    arxCompressWithW64(state, wlo, whi, last);
+}
+
+// 两半白化字已算好时的压缩主体
+// 16 轮按编译期轮号展开：前半用 (3r+j) mod 8，后半用 (5r+j) mod 8
+#define BASTION_HASH_ROUND_LO(R) do { \
+    if (((R) & 1) == 0) { \
+        BASTION_GMIX_SCALAR(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); \
+    } else { \
+        BASTION_HMIX_SCALAR(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); \
+    } \
+    /* ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6) */ \
+    { uint32_t tt = t[0]; t[0] = t[2]; t[2] = t[7]; t[7] = t[1]; t[1] = t[5]; t[5] = t[4]; t[4] = t[3]; t[3] = t[6]; t[6] = tt; } \
+    /* 白化字注入：映射结果与固定轮常数逐轮复合，每轮的密钥材料各不相同 */ \
+    t[0] += wLo[(3 * (R) + 0) & 7] ^ kRoundConstants[R][0]; t[1] += wLo[(3 * (R) + 1) & 7] ^ kRoundConstants[R][1]; \
+    t[2] += wLo[(3 * (R) + 2) & 7] ^ kRoundConstants[R][2]; t[3] += wLo[(3 * (R) + 3) & 7] ^ kRoundConstants[R][3]; \
+    t[4] += wLo[(3 * (R) + 4) & 7] ^ kRoundConstants[R][4]; t[5] += wLo[(3 * (R) + 5) & 7] ^ kRoundConstants[R][5]; \
+    t[6] += wLo[(3 * (R) + 6) & 7] ^ kRoundConstants[R][6]; t[7] += wLo[(3 * (R) + 7) & 7] ^ kRoundConstants[R][7]; \
+} while (0)
+
+#define BASTION_HASH_ROUND_HI(R) do { \
+    if (((R) & 1) == 0) { \
+        BASTION_GMIX_SCALAR(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); \
+    } else { \
+        BASTION_HMIX_SCALAR(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); \
+    } \
+    /* ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6) */ \
+    { uint32_t tt = t[0]; t[0] = t[2]; t[2] = t[7]; t[7] = t[1]; t[1] = t[5]; t[5] = t[4]; t[4] = t[3]; t[3] = t[6]; t[6] = tt; } \
+    /* 后半换 wHi 与 5r 注入序号 */ \
+    t[0] += wHi[(5 * ((R) - 8) + 0) & 7] ^ kRoundConstants[R][0]; t[1] += wHi[(5 * ((R) - 8) + 1) & 7] ^ kRoundConstants[R][1]; \
+    t[2] += wHi[(5 * ((R) - 8) + 2) & 7] ^ kRoundConstants[R][2]; t[3] += wHi[(5 * ((R) - 8) + 3) & 7] ^ kRoundConstants[R][3]; \
+    t[4] += wHi[(5 * ((R) - 8) + 4) & 7] ^ kRoundConstants[R][4]; t[5] += wHi[(5 * ((R) - 8) + 5) & 7] ^ kRoundConstants[R][5]; \
+    t[6] += wHi[(5 * ((R) - 8) + 6) & 7] ^ kRoundConstants[R][6]; t[7] += wHi[(5 * ((R) - 8) + 7) & 7] ^ kRoundConstants[R][7]; \
+} while (0)
+
+void arxCompressWithW64(uint32_t* state, const uint32_t wLo[8], const uint32_t wHi[8], bool last) {
+    // 保存旧状态用于前馈，末块把封口常数加进待加密的链值
+    uint32_t o[8];
+    uint32_t t[8];
+    for (int i = 0; i < 8; i++) {
+        o[i] = state[i];
+        t[i] = state[i] + (last ? kFinalConst[i] : 0u);
+    }
+
+    // 输入白化：两半一起异或，后半消息差也进入第 0 轮
+    t[0] ^= wLo[0] ^ wHi[0]; t[1] ^= wLo[1] ^ wHi[1]; t[2] ^= wLo[2] ^ wHi[2]; t[3] ^= wLo[3] ^ wHi[3];
+    t[4] ^= wLo[4] ^ wHi[4]; t[5] ^= wLo[5] ^ wHi[5]; t[6] ^= wLo[6] ^ wHi[6]; t[7] ^= wLo[7] ^ wHi[7];
+
+    // 16 轮 G/H Mix + ShiftRows + 每轮白化字注入，无栈上轮密钥、无密钥扩展
+    BASTION_HASH_ROUND_LO(0);  BASTION_HASH_ROUND_LO(1);  BASTION_HASH_ROUND_LO(2);  BASTION_HASH_ROUND_LO(3);
+    BASTION_HASH_ROUND_LO(4);  BASTION_HASH_ROUND_LO(5);  BASTION_HASH_ROUND_LO(6);  BASTION_HASH_ROUND_LO(7);
+    BASTION_HASH_ROUND_HI(8);  BASTION_HASH_ROUND_HI(9);  BASTION_HASH_ROUND_HI(10); BASTION_HASH_ROUND_HI(11);
+    BASTION_HASH_ROUND_HI(12); BASTION_HASH_ROUND_HI(13); BASTION_HASH_ROUND_HI(14); BASTION_HASH_ROUND_HI(15);
+
+    // 前馈：加密结果与（旧链值 + 前馈常数）异或，置换输出为 0 不再产生不动点
+    for (int i = 0; i < 8; i++) {
+        state[i] = t[i] ^ (o[i] + kFeedConst[i]);
+    }
+}
+#undef BASTION_HASH_ROUND_LO
+#undef BASTION_HASH_ROUND_HI
+
+// 4 条链的消息块各自做轻量密钥映射，转置成 [字][链] 布局供 SIMD 按字加载
+// 4 条链交错执行：映射内部是串行乘法依赖链，交错后 CPU 乱序执行同时调度 4 路
+void hashKeyMap4x(const uint8_t* blk[4], int off, uint32_t wT[8][4]) {
+    uint32_t m0[8], m1[8], m2[8], m3[8];
+    for (int i = 0; i < 8; i++) {
+        m0[i] = readU32LE(blk[0] + off + i * 4);
+        m1[i] = readU32LE(blk[1] + off + i * 4);
+        m2[i] = readU32LE(blk[2] + off + i * 4);
+        m3[i] = readU32LE(blk[3] + off + i * 4);
+    }
+    uint32_t w0[8], w1[8], w2[8], w3[8];
+    for (int i = 0; i < 8; i++) {
+        w0[i] = m0[i]; w1[i] = m1[i]; w2[i] = m2[i]; w3[i] = m3[i];
+    }
+
+    for (int k = 0; k < 4; k++) {
+        uint32_t t0 = w0[7], t1 = w1[7], t2 = w2[7], t3 = w3[7];
+        for (int i = 7; i > 0; i--) {
+            t0 = w0[i - 1] ^ xmxFinalize(t0); w0[i - 1] ^= t0;
+            t1 = w1[i - 1] ^ xmxFinalize(t1); w1[i - 1] ^= t1;
+            t2 = w2[i - 1] ^ xmxFinalize(t2); w2[i - 1] ^= t2;
+            t3 = w3[i - 1] ^ xmxFinalize(t3); w3[i - 1] ^= t3;
+        }
+        w0[7] ^= xmxFinalize(t0); w1[7] ^= xmxFinalize(t1);
+        w2[7] ^= xmxFinalize(t2); w3[7] ^= xmxFinalize(t3);
+        // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+        w0[3] = sboxWordApply32(w0[3]); w0[6] = sboxWordApply32(w0[6]);
+        w1[3] = sboxWordApply32(w1[3]); w1[6] = sboxWordApply32(w1[6]);
+        w2[3] = sboxWordApply32(w2[3]); w2[6] = sboxWordApply32(w2[6]);
+        w3[3] = sboxWordApply32(w3[3]); w3[6] = sboxWordApply32(w3[6]);
+    }
+
+    for (int j = 0; j < 8; j++) {
+        wT[j][0] = w0[j]; wT[j][1] = w1[j]; wT[j][2] = w2[j]; wT[j][3] = w3[j];
+    }
+}
+
+// 8 条链的消息块各自做轻量密钥映射，转置成 [字][链] 布局（AVX2 8 链压缩用）；
+// data 覆盖连续 8 个 chunk，blockOff 是链内当前 32 字节块的偏移
+// 映射内部是串行乘法依赖链，8 条链交错后 CPU 乱序执行同时调度 8 路
+void hashKeyMap8x(const uint8_t* data, int blockOff, uint32_t wT[8][8]) {
+    uint32_t w[8][8];
+    for (int lane = 0; lane < 8; lane++) {
+        const uint8_t* blk = data + lane * HASH_CHUNK_SIZE + blockOff;
+        for (int i = 0; i < 8; i++) w[lane][i] = readU32LE(blk + i * 4);
+    }
+
+    for (int k = 0; k < 4; k++) {
+        uint32_t t[8];
+        for (int lane = 0; lane < 8; lane++) t[lane] = w[lane][7];
+        for (int i = 7; i > 0; i--) {
+            for (int lane = 0; lane < 8; lane++) {
+                t[lane] = w[lane][i - 1] ^ xmxFinalize(t[lane]);
+                w[lane][i - 1] ^= t[lane];
+            }
+        }
+        for (int lane = 0; lane < 8; lane++) {
+            w[lane][7] ^= xmxFinalize(t[lane]);
+            // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+            w[lane][3] = sboxWordApply32(w[lane][3]);
+            w[lane][6] = sboxWordApply32(w[lane][6]);
+        }
+    }
+
+    for (int j = 0; j < 8; j++) {
+        for (int lane = 0; lane < 8; lane++) wT[j][lane] = w[lane][j];
+    }
+}
+
+#if BASTION_HASH_AVX2
+// 哈希 S 盒的 AES-NI 向量化常量
+// AESENCLAST 求 AES 域（0x11B）逆与仿射，线性映射拆成高/低 4 位两张 16 字节表，两次查表异或
+static const uint8_t kHashPhiLo[16] = {
+    0x00, 0x01, 0x09, 0x08, 0x41, 0x40, 0x48, 0x49, 0x7F, 0x7E, 0x76, 0x77, 0x3E, 0x3F, 0x37, 0x36
+};
+static const uint8_t kHashPhiHi[16] = {
+    0x00, 0xAA, 0x8D, 0x27, 0x89, 0x23, 0x04, 0xAE, 0xAD, 0x07, 0x20, 0x8A, 0x24, 0x8E, 0xA9, 0x03
+};
+static const uint8_t kHashRLo[16] = {
+    0x00, 0x48, 0xC2, 0x8A, 0x23, 0x6B, 0xE1, 0xA9, 0xBF, 0xF7, 0x7D, 0x35, 0x9C, 0xD4, 0x5E, 0x16
+};
+static const uint8_t kHashRHi[16] = {
+    0x00, 0xEE, 0xCB, 0x25, 0x12, 0xFC, 0xD9, 0x37, 0x2D, 0xC3, 0xE6, 0x08, 0x3F, 0xD1, 0xF4, 0x1A
+};
+// AESENCLAST 的 ShiftRows 逆置换：把 AES 状态列优先布局的移位还原成逐字节顺序
+static const uint8_t kHashShiftRows[16] = {
+    0x00, 0x0D, 0x0A, 0x07, 0x04, 0x01, 0x0E, 0x0B, 0x08, 0x05, 0x02, 0x0F, 0x0C, 0x09, 0x06, 0x03
+};
+// 基础 S 盒常数与 S0-S3 的 delta 逐字节合并成小端 32 位字常量
+static const uint32_t kHashSboxConst = 0xD34AA4FE;
+
+// 16 字节的 S 盒替换：S(x) = affine(inv_0x2D(x))
+static inline __m128i hashSbox16Aes(__m128i x) {
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i phiLo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kHashPhiLo));
+    const __m128i phiHi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kHashPhiHi));
+    const __m128i rLo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kHashRLo));
+    const __m128i rHi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kHashRHi));
+    const __m128i shift = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kHashShiftRows));
+
+    // 0x2D 域 -> AES 域的同构映射
+    __m128i lo = _mm_shuffle_epi8(phiLo, _mm_and_si128(x, m0f));
+    __m128i hi = _mm_shuffle_epi8(phiHi, _mm_and_si128(_mm_srli_epi16(x, 4), m0f));
+    __m128i y = _mm_xor_si128(lo, hi);
+
+    // AESENCLAST 做 AddRoundKey(0) + SubBytes + ShiftRows，再还原字节位置
+    y = _mm_aesenclast_si128(y, _mm_setzero_si128());
+    y = _mm_shuffle_epi8(y, shift);
+
+    // 线性层换回 Bastion 仿射并叠加 S 盒常数
+    lo = _mm_shuffle_epi8(rLo, _mm_and_si128(y, m0f));
+    hi = _mm_shuffle_epi8(rHi, _mm_and_si128(_mm_srli_epi16(y, 4), m0f));
+    y = _mm_xor_si128(lo, hi);
+    return _mm_xor_si128(y, _mm_set1_epi32(static_cast<int>(kHashSboxConst)));
+}
+
+// 32 字节（8 条链）的 S 盒替换：AESENCLAST 只有 128 位，拆成两个半区处理
+static inline __m256i hashSbox32Aes(__m256i x) {
+    __m128i lo = hashSbox16Aes(_mm256_castsi256_si128(x));
+    __m128i hi = hashSbox16Aes(_mm256_extracti128_si256(x, 1));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
+// 8 条链并排的 xmxFinalize（MurmurHash3 finalizer 的向量版），一次处理 8 个消息字
+static inline __m256i xmxFinalize8x(__m256i x) {
+    const __m256i c = _mm256_set1_epi32(0x45d9f3b);
+    x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 16));
+    x = _mm256_mullo_epi32(x, c);
+    x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 16));
+    x = _mm256_mullo_epi32(x, c);
+    x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 16));
+    return x;
+}
+
+// 8x8 个 32 位字的转置：8 条链各自连续 32 字节读入，转成“同一个字、8 条链”一列
+static inline void transpose8x8Dword(__m256i r[8]) {
+    __m256i t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+    __m256i t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+    __m256i t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+    __m256i t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+    __m256i t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+    __m256i t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+    __m256i t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+    __m256i t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+
+    __m256i u0 = _mm256_unpacklo_epi64(t0, t2);
+    __m256i u1 = _mm256_unpackhi_epi64(t0, t2);
+    __m256i u2 = _mm256_unpacklo_epi64(t1, t3);
+    __m256i u3 = _mm256_unpackhi_epi64(t1, t3);
+    __m256i u4 = _mm256_unpacklo_epi64(t4, t6);
+    __m256i u5 = _mm256_unpackhi_epi64(t4, t6);
+    __m256i u6 = _mm256_unpacklo_epi64(t5, t7);
+    __m256i u7 = _mm256_unpackhi_epi64(t5, t7);
+
+    r[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+    r[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+    r[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+    r[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+    r[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    r[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    r[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    r[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+}
+
+// 8 链轻量密钥映射的 AVX2 版本：乘法链 8 条链一次算完，S 盒按字散开查表后写回
+bool hashKeyMap8xAvx2(const uint8_t* data, int blockOff, uint32_t wT[8][8]) {
+    __m256i r[8];
+    for (int lane = 0; lane < 8; lane++) {
+        r[lane] = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(data + lane * HASH_CHUNK_SIZE + blockOff));
+    }
+    transpose8x8Dword(r);
+
+    for (int k = 0; k < 4; k++) {
+        __m256i t = r[7];
+        for (int i = 7; i > 0; i--) {
+            t = _mm256_xor_si256(r[i - 1], xmxFinalize8x(t));
+            r[i - 1] = _mm256_xor_si256(r[i - 1], t);
+        }
+        r[7] = _mm256_xor_si256(r[7], xmxFinalize8x(t));
+        // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+        if (g_hashAes) {
+            r[3] = hashSbox32Aes(r[3]);
+            r[6] = hashSbox32Aes(r[6]);
+        } else {
+            alignas(32) uint32_t tmp[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), r[3]);
+            for (int i = 0; i < 8; i++) tmp[i] = sboxWordApply32(tmp[i]);
+            r[3] = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), r[6]);
+            for (int i = 0; i < 8; i++) tmp[i] = sboxWordApply32(tmp[i]);
+            r[6] = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp));
+        }
+    }
+
+    for (int j = 0; j < 8; j++) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(wT[j]), r[j]);
+    }
+    return true;
+}
+#else
+bool hashKeyMap8xAvx2(const uint8_t* data, int blockOff, uint32_t wT[8][8]) {
+    (void)data; (void)blockOff; (void)wT;
+    return false;
+}
+#endif
 
 // 标量加解密函数（全局命名空间，供 Bastion_simd.cpp 调用）
 
@@ -1244,7 +1829,7 @@ void blockDecrypt(const uint8_t* src, uint8_t* dst, const BlockCipher& c) {
     writeU32LE(dst + 24, s6); writeU32LE(dst + 28, s7);
 }
 
-// uint64 批量异或
+// uint64 批量异或，32 字节用 4 次 64 位操作搞定
 void xorWords(const uint8_t* in, const uint8_t* key, uint8_t* out, int len) {
     int n = len & ~7;  // 8 字节对齐
     int i = 0;
@@ -1256,12 +1841,14 @@ void xorWords(const uint8_t* in, const uint8_t* key, uint8_t* out, int len) {
     }
 }
 
-// 4 块批量软件流水线加密：4 组独立状态字交错执行 16 轮，in/out 长度必须是 32 的整数倍
+// 4 块批量软件流水线加密，从 GO bastion.go 移植
+// in/out 长度必须是 32 的整数倍
 void encryptBlocksBatch4(const BlockCipher& c, const uint8_t* counter,
                          const uint8_t* in, uint8_t* out, int len) {
     int n = len / 32;  // 块数
     if (n <= 0) return;
 
+    // 加载 nonce 前 24 字节为 6 个 uint32
     uint32_t n0 = readU32LE(counter);
     uint32_t n1 = readU32LE(counter + 4);
     uint32_t n2 = readU32LE(counter + 8);
@@ -1272,6 +1859,7 @@ void encryptBlocksBatch4(const BlockCipher& c, const uint8_t* counter,
     const uint64_t* keys = c.roundKeys;
     int rounds = c.rounds;
 
+    // 4 组独立状态字，组间无数据依赖，CPU 同时调度 4 路流水线
     uint32_t s0_0, s1_0, s2_0, s3_0, s4_0, s5_0, s6_0, s7_0;
     uint32_t s0_1, s1_1, s2_1, s3_1, s4_1, s5_1, s6_1, s7_1;
     uint32_t s0_2, s1_2, s2_2, s3_2, s4_2, s5_2, s6_2, s7_2;
@@ -1434,7 +2022,7 @@ void encryptBlocksBatch4(const BlockCipher& c, const uint8_t* counter,
             ki += 4;
         }
 
-        // 输出白化
+        // 输出白化，用输出白化密钥而非最后一轮轮密钥
         {
             int ki_out = 4 + rounds * 4;
             uint32_t ok0 = (uint32_t)keys[ki_out], ok1 = (uint32_t)(keys[ki_out] >> 32);
@@ -1499,809 +2087,1577 @@ void encryptBlocksBatch4(const BlockCipher& c, const uint8_t* counter,
         }
     }
 }
+// ==================== 统一对外接口 ====================
+// 对外只有一个 Bastion_Execute 入口和一组增量调用，参数全部放进 BastionRequest
 
-// C API 实现
+namespace {
 
-extern "C" {
+// 回调读取的单块大小
+constexpr int64_t kStreamChunk = 4 * 1024 * 1024;
+// 处理器内部单次处理的大小，避免一次占用过多内存
+constexpr int64_t kProcChunk = 1024 * 1024;
 
-BASTION_API int Bastion_BlockEncrypt(const uint8_t* plaintext,
-                                     const uint8_t* key, int keyLen,
-                                     uint8_t* ciphertext) {
-    if (keyLen != Bastion::KEY_SIZE) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-    blockEncrypt(plaintext, ciphertext, c);
-    secureZero(&c, sizeof(c));
-    return 0;
-}
+// 统一输出，内存和回调两种目标走同一套计数
+struct SinkWriter {
+    BastionSink sink;
+    int64_t written = 0;
+    int32_t error = BASTION_OK;
 
-BASTION_API int Bastion_BlockDecrypt(const uint8_t* ciphertext,
-                                     const uint8_t* key, int keyLen,
-                                     uint8_t* plaintext) {
-    if (keyLen != Bastion::KEY_SIZE) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-    blockDecrypt(ciphertext, plaintext, c);
-    secureZero(&c, sizeof(c));
-    return 0;
-}
-
-BASTION_API int Bastion_CTRCryptBuffer(const uint8_t* key, int keyLen,
-                                       const uint8_t* nonce, int nonceLen,
-                                       const uint8_t* in, int inLen,
-                                       uint8_t* out) {
-    if (keyLen != Bastion::KEY_SIZE || nonceLen != Bastion::NONCE_SIZE) return -1;
-    if (inLen < 0) return -1;
-    // 有数据时输入输出指针不能为空（长度为 0 时允许传空指针）
-    if (inLen > 0 && (in == nullptr || out == nullptr)) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-    // 构造 32 字节 counter 块：前 24 字节 nonce + 后 8 字节计数器初值 0
-    uint8_t counter[32] = {0};
-    std::memcpy(counter, nonce, 24);
-    ctrCrypt(c, counter, in, out, inLen);
-    secureZero(&c, sizeof(c));
-    return 0;
-}
-
-BASTION_API int Bastion_CTRCrypt(const uint8_t* key, int keyLen,
-                                 const uint8_t* nonce, int nonceLen,
-                                 ReadCallback readCb, void* readCtx,
-                                 WriteCallback writeCb, void* writeCtx) {
-    if (keyLen != Bastion::KEY_SIZE || nonceLen != Bastion::NONCE_SIZE) return -1;
-    // 读写回调不能为空，否则循环里直接调用会崩溃
-    if (readCb == nullptr || writeCb == nullptr) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-
-    // 用 4MB 缓冲区分块处理，避免一次性加载大文件
-    const int BUF = 4 * 1024 * 1024;
-    std::unique_ptr<uint8_t[]> inBuf(new uint8_t[BUF]);
-    std::unique_ptr<uint8_t[]> outBuf(new uint8_t[BUF]);
-    // 构造 32 字节 counter 块
-    uint8_t ctr[32] = {0};
-    std::memcpy(ctr, nonce, 24);
-    uint64_t baseCtr = 0;
-
-    while (true) {
-        int n = readCb(readCtx, inBuf.get(), BUF);
-        if (n < 0) { secureZero(&c, sizeof(c)); return -1; }
-        // 回调声称读了超过请求长度的数据，后续按 n 读写会越界，按错误处理
-        if (n > BUF) { secureZero(&c, sizeof(c)); return -1; }
-        if (n == 0) break;
-        writeU64LE(ctr + 24, baseCtr);
-        ctrCrypt(c, ctr, inBuf.get(), outBuf.get(), n);
-        int blocks = n / 32;
-        baseCtr += (uint64_t)blocks;
-        // 尾部不足块也消耗了一个计数器值
-        if (n % 32 != 0) baseCtr++;
-        if (writeCb(writeCtx, outBuf.get(), n) != n) {
-            secureZero(&c, sizeof(c));
-            return -1;
+    bool write(const uint8_t* p, int64_t n) {
+        if (n <= 0) return true;
+        if (sink.mem != nullptr) {
+            if (n > sink.memCap - written) {
+                error = BASTION_E_BUFFER;
+                return false;
+            }
+            std::memcpy(sink.mem + written, p, (size_t)n);
+        } else if (sink.write != nullptr) {
+            if (sink.write(sink.writeCtx, p, n) != n) {
+                error = BASTION_E_IO;
+                return false;
+            }
+        } else {
+            error = BASTION_E_ARG;
+            return false;
         }
-        if (n < BUF) break;
+        written += n;
+        return true;
     }
-    secureZero(&c, sizeof(c));
-    return 0;
-}
+};
 
-BASTION_API int Bastion_CBCEncryptBuffer(const uint8_t* key, int keyLen,
-                                         const uint8_t* iv, int ivLen,
-                                         const uint8_t* plaintext, int plaintextLen,
-                                         uint8_t* out, int* outLen) {
-    if (keyLen != Bastion::KEY_SIZE || ivLen != Bastion::BLOCK_SIZE) return -1;
-    if (plaintextLen < 0) return -1;
-    // 有数据时明文指针不能为空；输出缓冲与长度指针无论如何都要有效
-    if (plaintextLen > 0 && plaintext == nullptr) return -1;
-    if (out == nullptr || outLen == nullptr) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-    bool ok = cbcEncryptBuffer(c, iv, plaintext, plaintextLen, out, outLen);
-    secureZero(&c, sizeof(c));
-    return ok ? 0 : -1;
-}
+// 统一输入，内存模式直接拷贝，回调模式负责把缓冲读满
+struct SourceReader {
+    BastionSource src;
+    int64_t pos = 0;
+    bool memMode = false;
 
-BASTION_API int Bastion_CBCDecryptBuffer(const uint8_t* key, int keyLen,
-                                         const uint8_t* iv, int ivLen,
-                                         const uint8_t* ciphertext, int ciphertextLen,
-                                         uint8_t* plaintext, int* plaintextLen) {
-    if (keyLen != Bastion::KEY_SIZE || ivLen != Bastion::BLOCK_SIZE) return -1;
-    if (ciphertextLen < 0) return -1;
-    // 有数据时密文指针不能为空；明文输出缓冲与长度指针无论如何都要有效
-    if (ciphertextLen > 0 && ciphertext == nullptr) return -1;
-    if (plaintext == nullptr || plaintextLen == nullptr) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-    bool ok = cbcDecryptBuffer(c, iv, ciphertext, ciphertextLen, plaintext, plaintextLen);
-    secureZero(&c, sizeof(c));
-    return ok ? 0 : -1;
-}
+    void init(const BastionSource& s) {
+        src = s;
+        memMode = (s.mem != nullptr);
+    }
 
-BASTION_API int Bastion_CBCEncrypt(const uint8_t* key, int keyLen,
-                                   const uint8_t* iv, int ivLen,
-                                   ReadCallback readCb, void* readCtx,
-                                   WriteCallback writeCb, void* writeCtx) {
-    if (keyLen != Bastion::KEY_SIZE || ivLen != Bastion::BLOCK_SIZE) return -1;
-    // 读写回调不能为空，否则循环里直接调用会崩溃
-    if (readCb == nullptr || writeCb == nullptr) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
-
-    const int BUF = 4 * 1024 * 1024;
-    std::unique_ptr<uint8_t[]> buf(new uint8_t[BUF + 32]);
-    // prev 用 uint32 寄存器存，省掉每块 memcpy 和逐字节 XOR
-    uint32_t p0 = readU32LE(iv), p1 = readU32LE(iv + 4);
-    uint32_t p2 = readU32LE(iv + 8), p3 = readU32LE(iv + 12);
-    uint32_t p4 = readU32LE(iv + 16), p5 = readU32LE(iv + 20);
-    uint32_t p6 = readU32LE(iv + 24), p7 = readU32LE(iv + 28);
-    int carry = 0;
-
-    while (true) {
-        int n = readCb(readCtx, buf.get() + carry, BUF);
-        if (n < 0) { secureZero(&c, sizeof(c)); return -1; }
-        // 缓冲区预留了 carry 个字节的空间，超过 BUF 就会写越界
-        if (n > BUF) { secureZero(&c, sizeof(c)); return -1; }
-        int end = carry + n;
-        int fullEnd = (end / 32) * 32;
-        // 逐块加密：P XOR prev -> E -> out
-        for (int i = 0; i < fullEnd; i += 32) {
-            uint8_t* bp = buf.get() + i;
-            uint32_t s0 = readU32LE(bp)      ^ p0;
-            uint32_t s1 = readU32LE(bp + 4)  ^ p1;
-            uint32_t s2 = readU32LE(bp + 8)  ^ p2;
-            uint32_t s3 = readU32LE(bp + 12) ^ p3;
-            uint32_t s4 = readU32LE(bp + 16) ^ p4;
-            uint32_t s5 = readU32LE(bp + 20) ^ p5;
-            uint32_t s6 = readU32LE(bp + 24) ^ p6;
-            uint32_t s7 = readU32LE(bp + 28) ^ p7;
-            encryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7, c.rounds, c.roundKeys);
-            writeU32LE(bp, s0);      p0 = s0;
-            writeU32LE(bp + 4, s1);  p1 = s1;
-            writeU32LE(bp + 8, s2);  p2 = s2;
-            writeU32LE(bp + 12, s3); p3 = s3;
-            writeU32LE(bp + 16, s4); p4 = s4;
-            writeU32LE(bp + 20, s5); p5 = s5;
-            writeU32LE(bp + 24, s6); p6 = s6;
-            writeU32LE(bp + 28, s7); p7 = s7;
+    // 返回实际读到的字节数，-1 表示出错；eof 表示数据已经读完
+    int64_t read(uint8_t* buf, int64_t len, bool& eof) {
+        eof = false;
+        if (len <= 0) {
+            eof = true;
+            return 0;
         }
-        if (fullEnd > 0) {
-            if (writeCb(writeCtx, buf.get(), fullEnd) != fullEnd) {
-                secureZero(&c, sizeof(c));
-                return -1;
+        if (memMode) {
+            int64_t remain = src.memLen - pos;
+            int64_t n = remain < len ? remain : len;
+            if (n > 0) std::memcpy(buf, src.mem + pos, (size_t)n);
+            pos += n;
+            eof = (pos >= src.memLen);
+            return n;
+        }
+        if (src.read == nullptr) return -1;
+        int64_t got = 0;
+        while (got < len) {
+            int64_t n = src.read(src.readCtx, buf + got, len - got);
+            if (n < 0) return -1;
+            if (n == 0) {
+                eof = true;
+                break;
+            }
+            // 回调报的长度超过请求长度时会写越界，按错误处理
+            if (n > len - got) return -1;
+            got += n;
+        }
+        return got;
+    }
+};
+
+// CTR 从任意字节偏移开始异或，counter 前 24 字节是 nonce，后 8 字节是起始计数器
+// 偏移按无符号处理：调用方传进来的累计偏移即使相加溢出也不会出现负的块内偏移
+void ctrCryptAt(const BlockCipher& c, const uint8_t* baseCounter, uint64_t byteOffset,
+                const uint8_t* in, uint8_t* out, int64_t len) {
+    if (len <= 0) return;
+
+    uint64_t base = readU64LE(baseCounter + 24) + byteOffset / 32;
+    int skip = (int)(byteOffset % 32);
+    int64_t pos = 0;
+    uint8_t ctr[32];
+
+    // 起始位置不在块边界，先取一个密钥流块把块内剩余部分消化掉
+    if (skip != 0) {
+        std::memcpy(ctr, baseCounter, 24);
+        writeU64LE(ctr + 24, base);
+        uint8_t ks[32];
+        blockEncrypt(ctr, ks, c);
+        int n = 32 - skip;
+        if ((int64_t)n > len) n = (int)len;
+        for (int i = 0; i < n; i++) out[i] = in[i] ^ ks[skip + i];
+        pos = n;
+        base++;
+    }
+
+    // 剩余部分按 64MB 一段交给批量 CTR，内部自己再按 SIMD 和多核分发
+    while (pos < len) {
+        int64_t remain = len - pos;
+        int chunk = remain > (int64_t)64 * 1024 * 1024 ? 64 * 1024 * 1024 : (int)remain;
+        std::memcpy(ctr, baseCounter, 24);
+        writeU64LE(ctr + 24, base);
+        ctrCrypt(c, ctr, in + pos, out + pos, chunk);
+        base += (uint64_t)((chunk + 31) / 32);
+        pos += chunk;
+    }
+}
+
+// 分块处理器基类，一次性执行和增量执行共用同一套状态机
+struct StreamProc {
+    SinkWriter out;
+    explicit StreamProc(const BastionSink& sink) { out.sink = sink; }
+    virtual ~StreamProc() {}
+    virtual bool update(const uint8_t* in, int64_t len) = 0;
+    // 返回 0 成功，负数是错误码，1 是 AEAD 认证失败
+    virtual int32_t finish() = 0;
+};
+
+// CTR：计数器和偏移一起推进，天然可以任意分块
+class CtrProc : public StreamProc {
+public:
+    BlockCipher cipher;
+    uint8_t counter[32] = {0};
+    int64_t baseOffset;
+    int64_t consumed = 0;
+    std::vector<uint8_t> buf;
+
+    CtrProc(const BastionRequest& req) : StreamProc(req.dst), baseOffset(req.offset) {
+        cipher.rounds = DEFAULT_ROUNDS;
+        expandKey(&cipher, req.key);
+        std::memcpy(counter, req.iv, 24);
+        buf.resize((size_t)kProcChunk);
+    }
+
+    ~CtrProc() override { secureZero(&cipher, sizeof(cipher)); }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        while (len > 0) {
+            int64_t n = len < kProcChunk ? len : kProcChunk;
+            ctrCryptAt(cipher, counter, (uint64_t)baseOffset + (uint64_t)consumed, in, buf.data(), n);
+            if (!out.write(buf.data(), n)) return false;
+            consumed += n;
+            in += n;
+            len -= n;
+        }
+        return true;
+    }
+
+    int32_t finish() override { return 0; }
+};
+
+// CBC 加密：不足一块的尾巴留到 finish，最后补 PKCS#7
+class CbcEncProc : public StreamProc {
+public:
+    BlockCipher cipher;
+    uint8_t prev[32];
+    uint8_t carry[32] = {0};
+    int carryLen = 0;
+
+    CbcEncProc(const BastionRequest& req) : StreamProc(req.dst) {
+        cipher.rounds = DEFAULT_ROUNDS;
+        expandKey(&cipher, req.key);
+        std::memcpy(prev, req.iv, 32);
+    }
+
+    ~CbcEncProc() override { secureZero(&cipher, sizeof(cipher)); }
+
+    bool pushBlock(const uint8_t* blk) {
+        uint8_t x[32], y[32];
+        for (int i = 0; i < 32; i++) x[i] = blk[i] ^ prev[i];
+        blockEncrypt(x, y, cipher);
+        std::memcpy(prev, y, 32);
+        return out.write(y, 32);
+    }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        // 先补齐上次剩下的不足一块
+        if (carryLen > 0) {
+            int64_t take = 32 - carryLen;
+            if (take > len) take = len;
+            std::memcpy(carry + carryLen, in, (size_t)take);
+            carryLen += (int)take;
+            in += take;
+            len -= take;
+            if (carryLen == 32) {
+                if (!pushBlock(carry)) return false;
+                carryLen = 0;
             }
         }
-        // 不足一块的尾部挪到开头
-        int leftover = end - fullEnd;
-        std::memmove(buf.get(), buf.get() + fullEnd, leftover);
-        carry = leftover;
-        if (n == 0 || n < BUF) {
-            // EOF，补 PKCS#7 填充
-            int padLen = 32 - carry;
-            uint8_t last[32];
-            std::memcpy(last, buf.get(), carry);
-            for (int i = carry; i < 32; i++) last[i] = (uint8_t)padLen;
-            uint32_t s0 = readU32LE(last)      ^ p0;
-            uint32_t s1 = readU32LE(last + 4)  ^ p1;
-            uint32_t s2 = readU32LE(last + 8)  ^ p2;
-            uint32_t s3 = readU32LE(last + 12) ^ p3;
-            uint32_t s4 = readU32LE(last + 16) ^ p4;
-            uint32_t s5 = readU32LE(last + 20) ^ p5;
-            uint32_t s6 = readU32LE(last + 24) ^ p6;
-            uint32_t s7 = readU32LE(last + 28) ^ p7;
-            encryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7, c.rounds, c.roundKeys);
-            writeU32LE(last, s0);
-            writeU32LE(last + 4, s1);
-            writeU32LE(last + 8, s2);
-            writeU32LE(last + 12, s3);
-            writeU32LE(last + 16, s4);
-            writeU32LE(last + 20, s5);
-            writeU32LE(last + 24, s6);
-            writeU32LE(last + 28, s7);
-            if (writeCb(writeCtx, last, 32) != 32) {
-                secureZero(&c, sizeof(c));
-                return -1;
+        int64_t fullBytes = (len / 32) * 32;
+        for (int64_t off = 0; off < fullBytes; off += 32) {
+            if (!pushBlock(in + off)) return false;
+        }
+        int64_t remain = len - fullBytes;
+        if (remain > 0) {
+            std::memcpy(carry, in + fullBytes, (size_t)remain);
+            carryLen = (int)remain;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        int padLen = 32 - carryLen;
+        for (int i = carryLen; i < 32; i++) carry[i] = (uint8_t)padLen;
+        if (!pushBlock(carry)) return out.error;
+        carryLen = 0;
+        return 0;
+    }
+};
+
+// CBC 解密：最后一块先扣住，收尾时才能校验填充
+class CbcDecProc : public StreamProc {
+public:
+    BlockCipher cipher;
+    uint8_t prev[32];
+    uint8_t pending[32];
+    uint8_t carry[32] = {0};
+    int carryLen = 0;
+    bool hasPending = false;
+
+    CbcDecProc(const BastionRequest& req) : StreamProc(req.dst) {
+        cipher.rounds = DEFAULT_ROUNDS;
+        expandKey(&cipher, req.key);
+        std::memcpy(prev, req.iv, 32);
+    }
+
+    ~CbcDecProc() override { secureZero(&cipher, sizeof(cipher)); }
+
+    // 解密一个完整密文块并写出明文，prev 更新成当前密文块
+    bool emit(const uint8_t* blk) {
+        uint8_t dec[32], plain[32];
+        blockDecrypt(blk, dec, cipher);
+        for (int i = 0; i < 32; i++) plain[i] = dec[i] ^ prev[i];
+        std::memcpy(prev, blk, 32);
+        return out.write(plain, 32);
+    }
+
+    bool feedBlock(const uint8_t* blk) {
+        if (hasPending) {
+            if (!emit(pending)) return false;
+        }
+        std::memcpy(pending, blk, 32);
+        hasPending = true;
+        return true;
+    }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        if (carryLen > 0) {
+            int64_t take = 32 - carryLen;
+            if (take > len) take = len;
+            std::memcpy(carry + carryLen, in, (size_t)take);
+            carryLen += (int)take;
+            in += take;
+            len -= take;
+            if (carryLen == 32) {
+                if (!feedBlock(carry)) return false;
+                carryLen = 0;
             }
+        }
+        int64_t fullBytes = (len / 32) * 32;
+        for (int64_t off = 0; off < fullBytes; off += 32) {
+            if (!feedBlock(in + off)) return false;
+        }
+        int64_t remain = len - fullBytes;
+        if (remain > 0) {
+            std::memcpy(carry, in + fullBytes, (size_t)remain);
+            carryLen = (int)remain;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        // 密文必须是 32 的整数倍，尾部零头说明数据被截断
+        if (carryLen != 0 || !hasPending) return BASTION_E_DATA;
+
+        uint8_t dec[32], plain[32];
+        blockDecrypt(pending, dec, cipher);
+        for (int i = 0; i < 32; i++) plain[i] = dec[i] ^ prev[i];
+
+        // 常量时间校验 PKCS#7 填充
+        int padLen = plain[31];
+        uint32_t pad = (uint32_t)padLen;
+        uint8_t bad = (uint8_t)((((pad - 1) >> 31) | ((32u - pad) >> 31)) & 1);
+        for (int i = 0; i < 32; i++) {
+            uint8_t b = plain[31 - i];
+            uint32_t idxDiff = (uint32_t)((int32_t)(padLen - i - 1));
+            uint8_t mask = (uint8_t)0 - (uint8_t)((idxDiff >> 31) ^ 1);
+            bad |= (b ^ (uint8_t)padLen) & mask;
+        }
+        if (bad != 0) return BASTION_E_DATA;
+
+        int writeLen = 32 - padLen;
+        if (writeLen > 0 && !out.write(plain, writeLen)) return out.error;
+        return 0;
+    }
+};
+
+// XTS：始终扣住最后 32 字节，收尾时再做密文窃取
+class XtsProc : public StreamProc {
+public:
+    BlockCipher c1, c2;
+    uint8_t tweak[32] = {0};
+    uint8_t hold[64] = {0};
+    int holdLen = 0;
+    bool encrypt;
+    std::vector<uint8_t> buf;
+
+    XtsProc(const BastionRequest& req) : StreamProc(req.dst), encrypt(req.mode == BASTION_MODE_ENCRYPT) {
+        c1.rounds = DEFAULT_ROUNDS;
+        c2.rounds = DEFAULT_ROUNDS;
+        expandKey(&c1, req.key);
+        expandKey(&c2, req.key2);
+        writeU64LE(tweak + 24, req.sector);
+        blockEncrypt(tweak, tweak, c2);
+        buf.resize((size_t)kProcChunk);
+    }
+
+    ~XtsProc() override {
+        secureZero(&c1, sizeof(c1));
+        secureZero(&c2, sizeof(c2));
+    }
+
+    // 处理一个完整块，tweak 往前走一格
+    bool pushBlock(const uint8_t* blk) {
+        uint8_t t[32], y[32];
+        std::memcpy(t, tweak, 32);
+        xtsProcessSegment(c1, t, blk, y, 1, encrypt, t);
+        std::memcpy(tweak, t, 32);
+        return out.write(y, 32);
+    }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        const uint8_t* p = in;
+        int64_t n = len;
+
+// 先把 hold 补满 64 字节再输出，只保留后 32 字节继续扣住，不足一块时等着不能丢尾部数据
+        if (n > 0 && holdLen < 64) {
+            int64_t take = 64 - holdLen;
+            if (take > n) take = n;
+            std::memcpy(hold + holdLen, p, (size_t)take);
+            holdLen += (int)take;
+            p += take;
+            n -= take;
+        }
+        if (holdLen == 64 && n > 0) {
+            if (!pushBlock(hold)) return false;
+            std::memcpy(hold, hold + 32, 32);
+            holdLen = 32;
+        }
+        // hold 里第二块后面至少还有 32 字节时才能处理它，保证收尾仍够一块做窃取
+        if (holdLen == 32 && n >= 32) {
+            if (!pushBlock(hold)) return false;
+            holdLen = 0;
+        }
+
+        // 中间大段数据整块处理，末尾始终留 32..63 字节给密文窃取
+        if (holdLen == 0) {
+            while (n > 32) {
+                int64_t procBytes = ((n - 32) / 32) * 32;
+                if (procBytes == 0) break;
+                if (procBytes > kProcChunk) procBytes = (kProcChunk / 32) * 32;
+                uint8_t t[32];
+                std::memcpy(t, tweak, 32);
+                xtsProcessSegment(c1, t, p, buf.data(), (int)(procBytes / 32), encrypt, t);
+                std::memcpy(tweak, t, 32);
+                if (!out.write(buf.data(), procBytes)) return false;
+                p += procBytes;
+                n -= procBytes;
+            }
+        }
+        if (n > 0) {
+            std::memcpy(hold + holdLen, p, (size_t)n);
+            holdLen += (int)n;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        if (holdLen < 32) return BASTION_E_DATA;
+
+        uint8_t tmp[64];
+        int fullBlocks = holdLen / 32;
+        int partial = holdLen % 32;
+        int processBlocks = fullBlocks;
+        uint8_t t[32];
+        std::memcpy(t, tweak, 32);
+        if (partial > 0) processBlocks = fullBlocks - 1;
+        if (processBlocks > 0) {
+            xtsProcessSegment(c1, t, hold, tmp, processBlocks, encrypt, t);
+        }
+        if (partial > 0) {
+            xtsCiphertextSteal(c1, hold, tmp, fullBlocks, partial, t, encrypt);
+        }
+        std::memcpy(tweak, t, 32);
+        return out.write(tmp, holdLen) ? 0 : out.error;
+    }
+};
+
+// 哈希：吸收完在收尾时输出 32 字节摘要
+class HashProc : public StreamProc {
+public:
+    Hash h;
+
+    explicit HashProc(const BastionRequest& req) : StreamProc(req.dst) { hashInit(&h); }
+    ~HashProc() override { secureZero(&h, sizeof(h)); }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        hashWrite64(&h, in, len);
+        return true;
+    }
+
+    int32_t finish() override {
+        uint8_t digest[32];
+        hashSum(&h, digest);
+        return out.write(digest, 32) ? 0 : out.error;
+    }
+};
+
+// MAC：吸收完在收尾时输出 32 字节认证码
+class MacProc : public StreamProc {
+public:
+    HMACCtx hmac;
+
+    explicit MacProc(const BastionRequest& req) : StreamProc(req.dst) {
+        hmacInit(&hmac, req.key, req.keyLen);
+    }
+    ~MacProc() override { secureZero(&hmac, sizeof(hmac)); }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        int64_t pos = 0;
+        while (pos < len) {
+            int n = (len - pos) > 0x7FFFFFFF ? 0x7FFFFFFF : (int)(len - pos);
+            hmacWrite(&hmac, in + pos, n);
+            pos += n;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        uint8_t mac[32];
+        hmacFinal(&hmac, mac);
+        return out.write(mac, 32) ? 0 : out.error;
+    }
+};
+
+// XOF 输出：把状态当密钥，零块做 CTR 展开，支持从任意输出偏移续取
+bool xofGenerateInto(const uint8_t state[32], const BastionSink& sink, int64_t offset, int64_t length) {
+    BlockCipher c;
+    c.rounds = DEFAULT_ROUNDS;
+    expandKey(&c, state);
+
+    uint8_t counter[32] = {0};
+    SinkWriter out;
+    out.sink = sink;
+
+    std::vector<uint8_t> zeros((size_t)kProcChunk, 0);
+    std::vector<uint8_t> buf((size_t)kProcChunk);
+
+    int64_t done = 0;
+    bool ok = true;
+    while (done < length) {
+        int64_t n = (length - done) < kProcChunk ? (length - done) : kProcChunk;
+        ctrCryptAt(c, counter, (uint64_t)offset + (uint64_t)done, zeros.data(), buf.data(), n);
+        if (!out.write(buf.data(), n)) {
+            ok = false;
             break;
         }
+        done += n;
     }
     secureZero(&c, sizeof(c));
-    return 0;
+    secureZero(zeros.data(), zeros.size());
+    secureZero(buf.data(), buf.size());
+    return ok;
 }
 
-BASTION_API int Bastion_CBCDecrypt(const uint8_t* key, int keyLen,
-                                   const uint8_t* iv, int ivLen,
-                                   ReadCallback readCb, void* readCtx,
-                                   WriteCallback writeCb, void* writeCtx) {
-    if (keyLen != Bastion::KEY_SIZE || ivLen != Bastion::BLOCK_SIZE) return -1;
-    // 读写回调不能为空，否则循环里直接调用会崩溃
-    if (readCb == nullptr || writeCb == nullptr) return -1;
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, key);
+// XOF 分块处理器：输入边吸收，收尾时再吐指定长度的输出
+class XofProc : public StreamProc {
+public:
+    Hash h;
+    int64_t outLen;
+    int64_t offset;
 
-    const int BUF = 4 * 1024 * 1024;
-    std::unique_ptr<uint8_t[]> buf(new uint8_t[BUF + 32]);
-    uint8_t prev[32];
-    std::memcpy(prev, iv, 32);
-    int carry = 0;
-    bool hasPending = false;
-    uint8_t pending[32];
+    explicit XofProc(const BastionRequest& req)
+        : StreamProc(req.dst), outLen(req.outLen), offset(req.offset) {
+        hashInit(&h);
+    }
+    ~XofProc() override { secureZero(&h, sizeof(h)); }
 
-    while (true) {
-        int n = readCb(readCtx, buf.get() + carry, BUF);
-        if (n < 0) { secureZero(&c, sizeof(c)); return -1; }
-        // 缓冲区预留了 carry 个字节的空间，超过 BUF 就会写越界
-        if (n > BUF) { secureZero(&c, sizeof(c)); return -1; }
-        int end = carry + n;
-        int fullEnd = (end / 32) * 32;
-        for (int i = 0; i < fullEnd; i += 32) {
-            if (hasPending) {
-                uint8_t dec[32];
-                blockDecrypt(pending, dec, c);
-                for (int j = 0; j < 32; j++) dec[j] ^= prev[j];
-                std::memcpy(prev, pending, 32);
-                if (writeCb(writeCtx, dec, 32) != 32) {
-                    secureZero(&c, sizeof(c));
-                    return -1;
-                }
-            }
-            std::memcpy(pending, buf.get() + i, 32);
-            hasPending = true;
-        }
-        int leftover = end - fullEnd;
-        std::memmove(buf.get(), buf.get() + fullEnd, leftover);
-        carry = leftover;
-        if (n == 0 || n < BUF) break;
+    bool update(const uint8_t* in, int64_t len) override {
+        hashWrite64(&h, in, len);
+        return true;
     }
 
-    if (!hasPending) { secureZero(&c, sizeof(c)); return -1; }
-    // 解密最后一块并校验填充
-    uint8_t plain[32];
-    blockDecrypt(pending, plain, c);
-    for (int i = 0; i < 32; i++) plain[i] ^= prev[i];
-
-    int padLen = plain[31];
-    uint32_t pad = (uint32_t)padLen;
-    uint8_t bad = (uint8_t)((((pad - 1) >> 31) | ((32u - pad) >> 31)) & 1);
-    for (int i = 0; i < 32; i++) {
-        uint8_t b = plain[31 - i];
-        uint32_t idxDiff = (uint32_t)((int32_t)(padLen - i - 1));
-        uint8_t mask = (uint8_t)0 - (uint8_t)((idxDiff >> 31) ^ 1);
-        bad |= (b ^ (uint8_t)padLen) & mask;
+    int32_t finish() override {
+        if (outLen <= 0) return 0;
+        uint8_t state[32];
+        hashSum(&h, state);
+        bool ok = xofGenerateInto(state, out.sink, offset, outLen);
+        secureZero(state, 32);
+        if (!ok) return out.error != BASTION_OK ? out.error : BASTION_E_BUFFER;
+        out.written = outLen;
+        return 0;
     }
-    if (bad != 0) { secureZero(&c, sizeof(c)); return -1; }
+};
 
-    int writeLen = 32 - padLen;
-    if (writeLen > 0) {
-        if (writeCb(writeCtx, plain, writeLen) != writeLen) {
-            secureZero(&c, sizeof(c));
-            return -1;
-        }
-    }
-    secureZero(&c, sizeof(c));
-    return 0;
-}
-
-BASTION_API int Bastion_XTSEncrypt(const uint8_t* key1, int key1Len,
-                                   const uint8_t* key2, int key2Len,
-                                   uint64_t sectorNum,
-                                   const uint8_t* plaintext, int plaintextLen,
-                                   uint8_t* ciphertext) {
-    if (key1Len != Bastion::KEY_SIZE || key2Len != Bastion::KEY_SIZE) return -1;
-    if (plaintextLen < Bastion::BLOCK_SIZE) return -1;
-    // 数据长度至少一块，明文指针必然要有效
-    if (plaintext == nullptr) return -1;
-    BlockCipher c1, c2;
-    c1.rounds = DEFAULT_ROUNDS; c2.rounds = DEFAULT_ROUNDS;
-    expandKey(&c1, key1);
-    expandKey(&c2, key2);
-    xtsProcess(c1, c2, plaintext, plaintextLen, sectorNum, true, ciphertext);
-    secureZero(&c1, sizeof(c1));
-    secureZero(&c2, sizeof(c2));
-    return 0;
-}
-
-BASTION_API int Bastion_XTSDecrypt(const uint8_t* key1, int key1Len,
-                                   const uint8_t* key2, int key2Len,
-                                   uint64_t sectorNum,
-                                   const uint8_t* ciphertext, int ciphertextLen,
-                                   uint8_t* plaintext) {
-    if (key1Len != Bastion::KEY_SIZE || key2Len != Bastion::KEY_SIZE) return -1;
-    if (ciphertextLen < Bastion::BLOCK_SIZE) return -1;
-    // 数据长度至少一块，密文指针必然要有效
-    if (ciphertext == nullptr) return -1;
-    BlockCipher c1, c2;
-    c1.rounds = DEFAULT_ROUNDS; c2.rounds = DEFAULT_ROUNDS;
-    expandKey(&c1, key1);
-    expandKey(&c2, key2);
-    xtsProcess(c1, c2, ciphertext, ciphertextLen, sectorNum, false, plaintext);
-    secureZero(&c1, sizeof(c1));
-    secureZero(&c2, sizeof(c2));
-    return 0;
-}
-
-BASTION_API int Bastion_AEADSeal(const uint8_t* key, int keyLen,
-                                 const uint8_t* nonce, int nonceLen,
-                                 const uint8_t* ad, int adLen,
-                                 const uint8_t* plaintext, int plaintextLen,
-                                 uint8_t* out, int* outLen) {
-    if (keyLen != Bastion::KEY_SIZE || nonceLen != Bastion::NONCE_SIZE) return -1;
-    if (ad == nullptr && adLen > 0) return -1;
-    if (adLen < 0 || plaintextLen < 0) return -1;
-    // 有数据时指针不能为空（长度为 0 时允许传空指针），输出指针与长度必须有效
-    if ((plaintext == nullptr && plaintextLen > 0) || out == nullptr || outLen == nullptr) return -1;
-
-    uint8_t encKey[32], macKey[32];
-    deriveAEADKeys(key, keyLen, nonce, nonceLen, encKey, macKey);
-
-    // CTR 加密，nonce 当计数器块前 24 字节，后 8 字节从 0 开始
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, encKey);
+// AEAD 加密：加密和算标签放在两个线程里流水，避免大文件多算一遍时间
+class AeadSealProc : public StreamProc {
+public:
+    BlockCipher cipher;
+    HMACCtx hmac;
     uint8_t counter[32] = {0};
-    std::memcpy(counter, nonce, 24);
-    ctrCrypt(c, counter, plaintext, out, plaintextLen);
-    secureZero(&c, sizeof(c));
+    int64_t baseOffset;
+    int64_t consumed = 0;
+    int64_t adLen;
+    uint8_t* outTag;
+    int32_t outTagLen;
 
-    // 算认证标签
-    uint8_t tag[16];
-    aeadComputeTag(macKey, ad, adLen, out, plaintextLen, tag);
-    std::memcpy(out + plaintextLen, tag, 16);
-    *outLen = plaintextLen + 16;
-
-    secureZero(encKey, 32);
-    secureZero(macKey, 32);
-    return 0;
-}
-
-BASTION_API int Bastion_AEADOpen(const uint8_t* key, int keyLen,
-                                 const uint8_t* nonce, int nonceLen,
-                                 const uint8_t* ad, int adLen,
-                                 const uint8_t* ciphertext, int ciphertextLen,
-                                 uint8_t* plaintext, int* plaintextLen) {
-    if (keyLen != Bastion::KEY_SIZE || nonceLen != Bastion::NONCE_SIZE) return -1;
-    if (ciphertextLen < 16) return -1;
-    if (ad == nullptr && adLen > 0) return -1;
-    if (adLen < 0) return -1;
-    // ciphertext 至少 16 字节所以不能为空；明文长度指针必须有效，解密结果为空时允许明文缓冲为空指针
-    if (ciphertext == nullptr || plaintextLen == nullptr) return -1;
-    if (plaintext == nullptr && ciphertextLen > 16) return -1;
-
-    int ctLen = ciphertextLen - 16;
-    const uint8_t* expectedTag = ciphertext + ctLen;
-
-    uint8_t encKey[32], macKey[32];
-    deriveAEADKeys(key, keyLen, nonce, nonceLen, encKey, macKey);
-
-    // 先验证标签，过了再解密
-    uint8_t actualTag[16];
-    aeadComputeTag(macKey, ad, adLen, ciphertext, ctLen, actualTag);
-    if (!constantTimeCompare(actualTag, expectedTag, 16)) {
-        secureZero(encKey, 32);
-        secureZero(macKey, 32);
-        return 1;  // 验证失败
-    }
-
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, encKey);
-    uint8_t counter[32] = {0};
-    std::memcpy(counter, nonce, 24);
-    ctrCrypt(c, counter, ciphertext, plaintext, ctLen);
-    secureZero(&c, sizeof(c));
-
-    *plaintextLen = ctLen;
-    secureZero(encKey, 32);
-    secureZero(macKey, 32);
-    return 0;
-}
-
-BASTION_API int Bastion_AEADSealStream(const uint8_t* key, int keyLen,
-                                       const uint8_t* nonce, int nonceLen,
-                                       const uint8_t* ad, int adLen,
-                                       ReadCallback readCb, void* readCtx,
-                                       WriteCallback writeCb, void* writeCtx,
-                                       uint8_t outTag[Bastion::TAG_SIZE]) {
-    if (keyLen != Bastion::KEY_SIZE || nonceLen != Bastion::NONCE_SIZE) return -1;
-    if (ad == nullptr && adLen > 0) return -1;
-    if (adLen < 0) return -1;
-    // 读写回调与标签输出缓冲不能为空，否则直接调用会崩溃
-    if (readCb == nullptr || writeCb == nullptr || outTag == nullptr) return -1;
-
-    uint8_t encKey[32], macKey[32];
-    deriveAEADKeys(key, keyLen, nonce, nonceLen, encKey, macKey);
-
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, encKey);
-
-    // HMAC 边读边算，CTR 边读边加密
-    Hash innerH, outerH;
-    hashInit(&innerH);
-    hashInit(&outerH);
-    uint8_t ipad[32], opad[32];
-    for (int i = 0; i < 32; i++) { ipad[i] = macKey[i] ^ 0x36; opad[i] = macKey[i] ^ 0x5C; }
-    // ipad/opad 都是 32 字节，直接异或到初始状态构造带密钥的哈希状态
-    for (int i = 0; i < 8; i++) {
-        innerH.state[i] = ARX_INIT_STATE[i] ^ readU32LE(ipad + i * 4);
-        outerH.state[i] = ARX_INIT_STATE[i] ^ readU32LE(opad + i * 4);
-    }
-
-    // aad 进 inner
-    if (adLen > 0) hashWrite(&innerH, ad, adLen);
-
-    const int BUF = 4 * 1024 * 1024;
-    // 双缓冲：主线程 CTR 加密时，HMAC 线程并行消费上一块密文算 inner 哈希
-    std::unique_ptr<uint8_t[]> inBufs[2];
-    std::unique_ptr<uint8_t[]> outBufs[2];
-    inBufs[0].reset(new uint8_t[BUF]);
-    inBufs[1].reset(new uint8_t[BUF]);
-    outBufs[0].reset(new uint8_t[BUF]);
-    outBufs[1].reset(new uint8_t[BUF]);
-
-    // 槽位状态：0=空闲，1=密文已就绪待 HMAC 消费
+    std::unique_ptr<uint8_t[]> slot[2];
     int slotState[2] = {0, 0};
     int slotLen[2] = {0, 0};
     std::mutex mtx;
-    std::condition_variable cvProduce;   // 主线程等待槽位空闲
-    std::condition_variable cvConsume;   // HMAC 线程等待密文就绪
-    bool macDone = false;
-    bool ioError = false;
+    std::condition_variable cvProduce;
+    std::condition_variable cvConsume;
+    std::thread worker;
+    bool stopping = false;
+    bool failed = false;
+    int cur = 0;
 
-    std::thread macThread([&] {
-        int slot = 0;
+    AeadSealProc(const BastionRequest& req) : StreamProc(req.dst), baseOffset(req.offset) {
+        adLen = req.adLen;
+        outTag = req.outTag;
+        outTagLen = req.outTagLen;
+
+        uint8_t encKey[32], macKey[32];
+        deriveAEADKeys(req.key, req.keyLen, req.iv, req.ivLen, encKey, macKey);
+        cipher.rounds = DEFAULT_ROUNDS;
+        expandKey(&cipher, encKey);
+        hmacInit(&hmac, macKey, 32);
+        if (req.adLen > 0) hmacWrite(&hmac, req.ad, req.adLen);
+        secureZero(encKey, 32);
+        secureZero(macKey, 32);
+
+        std::memcpy(counter, req.iv, 24);
+        slot[0].reset(new uint8_t[(size_t)kProcChunk]);
+        slot[1].reset(new uint8_t[(size_t)kProcChunk]);
+        worker = std::thread([this] { workerLoop(); });
+    }
+
+    ~AeadSealProc() override {
+        stopWorker();
+        secureZero(&cipher, sizeof(cipher));
+        secureZero(&hmac, sizeof(hmac));
+    }
+
+    void workerLoop() {
+        int s = 0;
         while (true) {
             std::unique_lock<std::mutex> lk(mtx);
-            cvConsume.wait(lk, [&] { return slotState[slot] == 1 || macDone; });
-            if (slotState[slot] == 1) {
-                hashWrite(&innerH, outBufs[slot].get(), slotLen[slot]);
-                slotState[slot] = 0;
+            cvConsume.wait(lk, [&] { return slotState[s] == 1 || stopping; });
+            if (slotState[s] == 1) {
+                hmacWrite(&hmac, slot[s].get(), slotLen[s]);
+                slotState[s] = 0;
                 lk.unlock();
                 cvProduce.notify_one();
-                slot = 1 - slot;
-            } else if (macDone) {
-                // 收尾：处理主线程退出时可能残留的密文槽位
+                s ^= 1;
+            } else {
+                // 收尾时把还没消费的槽位处理掉
                 for (int k = 0; k < 2; k++) {
                     if (slotState[k] == 1) {
-                        hashWrite(&innerH, outBufs[k].get(), slotLen[k]);
+                        hmacWrite(&hmac, slot[k].get(), slotLen[k]);
                         slotState[k] = 0;
                     }
                 }
                 break;
             }
         }
-    });
+    }
 
-    uint8_t ctr[32] = {0};
-    std::memcpy(ctr, nonce, 24);
-    uint64_t baseCtr = 0;
-    int64_t ctLen = 0;
+    void stopWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stopping = true;
+        }
+        cvConsume.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        while (len > 0) {
+            int64_t n = len < kProcChunk ? len : kProcChunk;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cvProduce.wait(lk, [&] { return slotState[cur] == 0 || failed; });
+                if (failed) return false;
+            }
+            // 用累计字节偏移定位密钥流，分块大小不是 32 的整数倍时也能接着上一块继续
+            ctrCryptAt(cipher, counter, (uint64_t)baseOffset + (uint64_t)consumed, in, slot[cur].get(), n);
+            if (!out.write(slot[cur].get(), n)) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    failed = true;
+                }
+                cvProduce.notify_all();
+                return false;
+            }
+            consumed += n;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                slotLen[cur] = (int)n;
+                slotState[cur] = 1;
+            }
+            cvConsume.notify_one();
+            cur ^= 1;
+            in += n;
+            len -= n;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        stopWorker();
+        if (failed) return out.error != BASTION_OK ? out.error : BASTION_E_IO;
+
+        int64_t ctLen = out.written;
+        uint8_t lenBuf[16];
+        writeU64LE(lenBuf, (uint64_t)adLen);
+        writeU64LE(lenBuf + 8, (uint64_t)ctLen);
+        hmacWrite(&hmac, lenBuf, 16);
+
+        uint8_t fullTag[32];
+        hmacFinal(&hmac, fullTag);
+        int32_t code = 0;
+        if (outTag != nullptr) {
+            if (outTagLen < (int32_t)Bastion::TAG_SIZE) {
+                code = BASTION_E_ARG;
+            } else {
+                std::memcpy(outTag, fullTag, Bastion::TAG_SIZE);
+            }
+        } else if (!out.write(fullTag, Bastion::TAG_SIZE)) {
+            code = out.error;
+        }
+        secureZero(fullTag, 32);
+        return code;
+    }
+};
+
+// AEAD 解密：密文一边算标签一边解密，收尾时比较标签
+class AeadOpenProc : public StreamProc {
+public:
+    BlockCipher cipher;
+    HMACCtx hmac;
+    uint8_t counter[32] = {0};
+    int64_t baseOffset;
+    int64_t consumed = 0;
+    int64_t adLen;
+    uint8_t expected[Bastion::TAG_SIZE];
+
+    std::unique_ptr<uint8_t[]> slot[2];
+    std::unique_ptr<uint8_t[]> plainBuf;
+    int slotState[2] = {0, 0};
+    int slotLen[2] = {0, 0};
+    std::mutex mtx;
+    std::condition_variable cvProduce;
+    std::condition_variable cvConsume;
+    std::thread worker;
+    bool stopping = false;
+    bool failed = false;
     int cur = 0;
 
-    while (true) {
-        {
-            std::unique_lock<std::mutex> lk(mtx);
-            cvProduce.wait(lk, [&] { return slotState[cur] == 0; });
-        }
-        int n = readCb(readCtx, inBufs[cur].get(), BUF);
-        if (n < 0) { ioError = true; break; }
-        // 回调声称读了超过请求长度的数据，后续按 n 加解密会越界，按 I/O 错误处理
-        if (n > BUF) { ioError = true; break; }
-        if (n == 0) break;
-        writeU64LE(ctr + 24, baseCtr);
-        ctrCrypt(c, ctr, inBufs[cur].get(), outBufs[cur].get(), n);
-        int blocks = n / 32;
-        baseCtr += (uint64_t)blocks;
-        if (n % 32 != 0) baseCtr++;
-        if (writeCb(writeCtx, outBufs[cur].get(), n) != n) { ioError = true; break; }
-        ctLen += n;
-        {
-            std::unique_lock<std::mutex> lk(mtx);
-            slotLen[cur] = n;
-            slotState[cur] = 1;
-        }
-        cvConsume.notify_one();
-        cur = 1 - cur;
-        if (n < BUF) break;
-    }
+    AeadOpenProc(const BastionRequest& req) : StreamProc(req.dst), baseOffset(req.offset) {
+        adLen = req.adLen;
 
-    // 通知 HMAC 线程收尾并等待其消费完残留密文
-    {
-        std::unique_lock<std::mutex> lk(mtx);
-        macDone = true;
-    }
-    cvConsume.notify_all();
-    macThread.join();
-
-    secureZero(&c, sizeof(c));
-    if (ioError) {
+        uint8_t encKey[32], macKey[32];
+        deriveAEADKeys(req.key, req.keyLen, req.iv, req.ivLen, encKey, macKey);
+        cipher.rounds = DEFAULT_ROUNDS;
+        expandKey(&cipher, encKey);
+        hmacInit(&hmac, macKey, 32);
+        if (req.adLen > 0) hmacWrite(&hmac, req.ad, req.adLen);
         secureZero(encKey, 32);
         secureZero(macKey, 32);
-        return -1;
+
+        std::memcpy(expected, req.tag, Bastion::TAG_SIZE);
+        std::memcpy(counter, req.iv, 24);
+        slot[0].reset(new uint8_t[(size_t)kProcChunk]);
+        slot[1].reset(new uint8_t[(size_t)kProcChunk]);
+        plainBuf.reset(new uint8_t[(size_t)kProcChunk]);
+        worker = std::thread([this] { workerLoop(); });
     }
 
-    // 追加长度域（aadLen、ctLen 均为主线程写入的量，与 HMAC 消费顺序一致）
-    uint8_t lenBuf[16];
-    writeU64LE(lenBuf, (uint64_t)adLen);
-    writeU64LE(lenBuf + 8, (uint64_t)ctLen);
-    hashWrite(&innerH, lenBuf, 16);
-
-    uint8_t innerHash[32];
-    hashSum(&innerH, innerHash);
-    hashWrite(&outerH, innerHash, 32);
-    uint8_t fullTag[32];
-    hashSum(&outerH, fullTag);
-    std::memcpy(outTag, fullTag, 16);
-
-    secureZero(encKey, 32);
-    secureZero(macKey, 32);
-    return 0;
-}
-
-BASTION_API int Bastion_Hash(const uint8_t* input, int64_t inputLen,
-                            uint8_t out[Bastion::BLOCK_SIZE]) {
-    // 长度不能为负；有数据时指针不能为空（空输入的指针允许为空）
-    if (inputLen < 0 || (input == nullptr && inputLen > 0)) return -1;
-    Hash h;
-    hashInit(&h);
-    hashWrite64(&h, input, inputLen);
-    hashSum(&h, out);
-    return 0;
-}
-
-BASTION_API int Bastion_HashStream(ReadCallback readCb, void* ctx,
-                                   uint8_t out[Bastion::BLOCK_SIZE]) {
-    // 读回调不能为空，否则循环里直接调用会崩溃
-    if (readCb == nullptr) return -1;
-    Hash h;
-    hashInit(&h);
-    const int BUF = 4 * 1024 * 1024;
-    std::unique_ptr<uint8_t[]> buf(new uint8_t[BUF]);
-    while (true) {
-        int n = readCb(ctx, buf.get(), BUF);
-        if (n < 0) return -1;
-        // 回调声称读了超过请求长度的数据，hashWrite 按 n 读取会越界
-        if (n > BUF) return -1;
-        if (n == 0) break;
-        hashWrite(&h, buf.get(), n);
-        if (n < BUF) break;
-    }
-    hashSum(&h, out);
-    return 0;
-}
-
-BASTION_API int Bastion_XOF(const uint8_t* input, int64_t inputLen,
-                           int length, uint8_t* out) {
-    if (length <= 0 || out == nullptr) return -1;
-    if (inputLen < 0 || (input == nullptr && inputLen > 0)) return -1;
-    // 先算哈希，再用哈希值当密钥对零块做 CTR 扩展
-    uint8_t state[32];
-    Hash h;
-    hashInit(&h);
-    hashWrite64(&h, input, inputLen);
-    hashSum(&h, state);
-
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, state);
-
-    // counter 全 0，零块当输入走批量加密出密钥流，一次 4KB
-    uint8_t counter[32] = {0};
-    static const uint8_t zeros[4096] = {0};
-    uint64_t baseCtr = 0;
-    int written = 0;
-    while (written < length) {
-        int remain = length - written;
-        int chunk = remain >= (int)sizeof(zeros) ? (int)sizeof(zeros) : (remain / 32) * 32;
-        if (chunk <= 0) break;
-        writeU64LE(counter + 24, baseCtr);
-        encryptBlocksDispatched(c, counter, zeros, out + written, chunk);
-        written += chunk;
-        baseCtr += (uint64_t)(chunk / 32);
-    }
-    // 不足一块的尾巴，单块加密取前几个字节
-    if (written < length) {
-        writeU64LE(counter + 24, baseCtr);
-        uint8_t ks[32];
-        blockEncrypt(counter, ks, c);
-        for (int i = written; i < length; i++) out[i] = ks[i - written];
-    }
-    secureZero(&c, sizeof(c));
-    return 0;
-}
-
-BASTION_API int Bastion_HMAC(const uint8_t* key, int keyLen,
-                            const uint8_t* data, int64_t dataLen,
-                            uint8_t out[Bastion::BLOCK_SIZE]) {
-    if (keyLen < 0 || dataLen < 0) return -1;
-    // 有数据时指针不能为空（空输入的指针允许为空）
-    if ((key == nullptr && keyLen > 0) || (data == nullptr && dataLen > 0)) return -1;
-    hmacCompute(key, keyLen, data, dataLen, out);
-    return 0;
-}
-
-BASTION_API int Bastion_HKDF(const uint8_t* masterKey, int masterKeyLen,
-                             const uint8_t* salt, int saltLen,
-                             const uint8_t* info, int infoLen,
-                             int length, uint8_t* out) {
-    if (length <= 0 || length > 255 * 32 || out == nullptr) return -1;
-    if (masterKeyLen < 0 || saltLen < 0 || infoLen < 0) return -1;
-    // 有数据时指针不能为空（长度为 0 时允许传空指针，对应"无 salt/无 info"）
-    if ((masterKey == nullptr && masterKeyLen > 0) ||
-        (salt == nullptr && saltLen > 0) ||
-        (info == nullptr && infoLen > 0)) return -1;
-    uint8_t prk[32];
-    hkdfExtract(masterKey, masterKeyLen, salt, saltLen, prk);
-    bool ok = hkdfExpand(prk, info, infoLen, length, out);
-    // prk 是主密钥派生的中间密钥，用完清掉
-    secureZero(prk, 32);
-    if (!ok) return -1;
-    return 0;
-}
-
-BASTION_API int Bastion_PBKDF2(const uint8_t* password, int passwordLen,
-                               const uint8_t* salt, int saltLen,
-                               int iterations, int keyLength,
-                               uint8_t* out) {
-    if (iterations < 1 || keyLength < 1 || passwordLen <= 0) return -1;
-    if (password == nullptr || (salt == nullptr && saltLen > 0)) return -1;
-    if (saltLen < 0) return -1;
-    // keyLength 接近 int 上限时下面的 keyLength + 31 会溢出，提前拒绝
-    if (keyLength > (std::numeric_limits<int>::max)() - 31) return -1;
-    // salt 长度接近 int 上限时下面的 saltLen + 4 会溢出，提前拒绝
-    if (saltLen > (std::numeric_limits<int>::max)() - 4) return -1;
-    int numBlocks = (keyLength + 31) / 32;
-    int offset = 0;
-    // salt 长度不定，动态分配防栈溢出
-    std::unique_ptr<uint8_t[]> inputBuf(new uint8_t[saltLen + 4]);
-    uint8_t* input = inputBuf.get();
-
-    // 块数不足 4 时 4 路并行只有开销没有收益，直接串行
-    if (numBlocks < 4) {
-        for (int blockIdx = 1; blockIdx <= numBlocks; blockIdx++) {
-            // U1 = HMAC(password, salt || BE(blockIdx))
-            int inputLen = 0;
-            if (saltLen > 0) {
-                std::memcpy(input, salt, saltLen);
-                inputLen = saltLen;
-            }
-            // 块索引大端，RFC 2898 标准
-            input[inputLen] = (uint8_t)(blockIdx >> 24);
-            input[inputLen + 1] = (uint8_t)(blockIdx >> 16);
-            input[inputLen + 2] = (uint8_t)(blockIdx >> 8);
-            input[inputLen + 3] = (uint8_t)blockIdx;
-            inputLen += 4;
-
-            uint8_t uPrev[32];
-            hmacCompute(password, passwordLen, input, inputLen, uPrev);
-            uint8_t accumulator[32];
-            std::memcpy(accumulator, uPrev, 32);
-
-            // 迭代 c-1 次
-            for (int j = 2; j <= iterations; j++) {
-                uint8_t uCurr[32];
-                hmacCompute(password, passwordLen, uPrev, 32, uCurr);
-                for (int k = 0; k < 32; k++) accumulator[k] ^= uCurr[k];
-                std::memcpy(uPrev, uCurr, 32);
-            }
-
-            int copyLen = 32;
-            if (offset + copyLen > keyLength) copyLen = keyLength - offset;
-            std::memcpy(out + offset, accumulator, copyLen);
-            offset += copyLen;
-
-            // 迭代中间值就是派生密钥材料，写完马上清掉
-            secureZero(uPrev, 32);
-            secureZero(accumulator, 32);
-        }
-        return 0;
+    ~AeadOpenProc() override {
+        stopWorker();
+        secureZero(&cipher, sizeof(cipher));
+        secureZero(&hmac, sizeof(hmac));
     }
 
-    // 4 个输出块一组并行（RFC 2898 各块链独立），迭代热点的 HMAC 走 4 链 SIMD
-    for (int base = 1; base <= numBlocks; base += 4) {
-        int n = numBlocks - base + 1;
-        if (n > 4) n = 4;
-
-        uint8_t accum[4][32];
-        uint8_t uPrev[4][32];
-
-        // U1 = HMAC(password, salt || BE(blockIdx))
-        for (int i = 0; i < n; i++) {
-            int blockIdx = base + i;
-            int inputLen = 0;
-            if (saltLen > 0) {
-                std::memcpy(input, salt, saltLen);
-                inputLen = saltLen;
-            }
-            // 块索引大端，RFC 2898 标准
-            input[inputLen] = (uint8_t)(blockIdx >> 24);
-            input[inputLen + 1] = (uint8_t)(blockIdx >> 16);
-            input[inputLen + 2] = (uint8_t)(blockIdx >> 8);
-            input[inputLen + 3] = (uint8_t)blockIdx;
-            inputLen += 4;
-
-            hmacCompute(password, passwordLen, input, inputLen, uPrev[i]);
-            std::memcpy(accum[i], uPrev[i], 32);
-        }
-
-        // 迭代 c-1 次：n 条链并行（n==4 时走 4 链 SIMD）
-        for (int j = 2; j <= iterations; j++) {
-            uint8_t uCurr[4][32];
-            if (n == 4) {
-                const uint8_t* msgs[4] = { uPrev[0], uPrev[1], uPrev[2], uPrev[3] };
-                hmacBlock4x(password, passwordLen, msgs, uCurr);
+    void workerLoop() {
+        int s = 0;
+        while (true) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cvConsume.wait(lk, [&] { return slotState[s] == 1 || stopping; });
+            if (slotState[s] == 1) {
+                hmacWrite(&hmac, slot[s].get(), slotLen[s]);
+                slotState[s] = 0;
+                lk.unlock();
+                cvProduce.notify_one();
+                s ^= 1;
             } else {
-                for (int i = 0; i < n; i++) {
-                    hmacCompute(password, passwordLen, uPrev[i], 32, uCurr[i]);
+                for (int k = 0; k < 2; k++) {
+                    if (slotState[k] == 1) {
+                        hmacWrite(&hmac, slot[k].get(), slotLen[k]);
+                        slotState[k] = 0;
+                    }
                 }
+                break;
             }
-            for (int i = 0; i < n; i++) {
-                for (int k = 0; k < 32; k++) accum[i][k] ^= uCurr[i][k];
-                std::memcpy(uPrev[i], uCurr[i], 32);
-            }
-        }
-
-        for (int i = 0; i < n; i++) {
-            int copyLen = 32;
-            if (offset + copyLen > keyLength) copyLen = keyLength - offset;
-            std::memcpy(out + offset, accum[i], copyLen);
-            offset += copyLen;
-
-            // 迭代中间值就是派生密钥材料，写完马上清掉
-            secureZero(uPrev[i], 32);
-            secureZero(accum[i], 32);
         }
     }
-    return 0;
+
+    void stopWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stopping = true;
+        }
+        cvConsume.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    bool update(const uint8_t* in, int64_t len) override {
+        while (len > 0) {
+            int64_t n = len < kProcChunk ? len : kProcChunk;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cvProduce.wait(lk, [&] { return slotState[cur] == 0 || failed; });
+                if (failed) return false;
+            }
+            std::memcpy(slot[cur].get(), in, (size_t)n);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                slotLen[cur] = (int)n;
+                slotState[cur] = 1;
+            }
+            cvConsume.notify_one();
+
+            // 同加密侧：按累计字节偏移续接密钥流，分块不必按 32 字节对齐
+            ctrCryptAt(cipher, counter, (uint64_t)baseOffset + (uint64_t)consumed, slot[cur].get(), plainBuf.get(), n);
+            if (!out.write(plainBuf.get(), n)) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    failed = true;
+                }
+                cvProduce.notify_all();
+                return false;
+            }
+            consumed += n;
+            cur ^= 1;
+            in += n;
+            len -= n;
+        }
+        return true;
+    }
+
+    int32_t finish() override {
+        stopWorker();
+        if (failed) return out.error != BASTION_OK ? out.error : BASTION_E_IO;
+
+        uint8_t lenBuf[16];
+        writeU64LE(lenBuf, (uint64_t)adLen);
+        writeU64LE(lenBuf + 8, (uint64_t)out.written);
+        hmacWrite(&hmac, lenBuf, 16);
+
+        uint8_t fullTag[32];
+        hmacFinal(&hmac, fullTag);
+        bool ok = constantTimeCompare(fullTag, expected, Bastion::TAG_SIZE);
+        secureZero(fullTag, 32);
+        return ok ? 0 : BASTION_AUTH_FAIL;
+    }
+};
+
+// HKDF：输出长度受 255 个哈希块限制
+bool hkdfDerive(const BastionRequest& req, SinkWriter& out) {
+    uint8_t prk[32];
+    hkdfExtract(req.key, req.keyLen, req.salt, req.saltLen, prk);
+    std::vector<uint8_t> buf((size_t)req.outLen);
+    bool ok = hkdfExpand(prk, req.info, req.infoLen, (int)req.outLen, buf.data());
+    secureZero(prk, 32);
+    if (!ok) {
+        secureZero(buf.data(), buf.size());
+        return false;
+    }
+    bool written = out.write(buf.data(), req.outLen);
+    secureZero(buf.data(), buf.size());
+    return written;
 }
 
-BASTION_API int Bastion_DeriveKey(const char* context,
-                                  const uint8_t* keyMaterial, int keyMaterialLen,
-                                  int length, uint8_t* out) {
-    if (length <= 0 || out == nullptr) return -1;
-    if (context == nullptr || keyMaterialLen < 0) return -1;
-    if (keyMaterial == nullptr && keyMaterialLen > 0) return -1;
-    // input = context + 0x00 + keyMaterial
-    int ctxLen = (int)std::strlen(context);
-    // 两段长度相加超过 int 上限时总长度会算成负数，提前拒绝
-    if (keyMaterialLen > (std::numeric_limits<int>::max)() - 1 - ctxLen) return -1;
-    std::unique_ptr<uint8_t[]> input(new uint8_t[ctxLen + 1 + keyMaterialLen]);
-    std::memcpy(input.get(), context, ctxLen);
-    input[ctxLen] = 0x00;
-    std::memcpy(input.get() + ctxLen + 1, keyMaterial, keyMaterialLen);
+// PBKDF2：按输出块逐个算，块之间互相独立
+bool pbkdf2Derive(const BastionRequest& req, SinkWriter& out) {
+    // 负数长度会把下面的缓冲大小算错，入口已经拦过一次，这里再守一道
+    if (req.saltLen < 0 || req.keyLen < 0) return false;
+    int64_t keyLength = req.outLen;
+    int numBlocks = (int)((keyLength + 31) / 32);
+    std::vector<uint8_t> input((size_t)req.saltLen + 4);
+    int64_t offset = 0;
+
+    for (int blockIdx = 1; blockIdx <= numBlocks; blockIdx++) {
+        int inputLen = 0;
+        if (req.saltLen > 0) {
+            std::memcpy(input.data(), req.salt, (size_t)req.saltLen);
+            inputLen = req.saltLen;
+        }
+        // 块索引按大端写入，RFC 2898 规定
+        input[inputLen] = (uint8_t)(blockIdx >> 24);
+        input[inputLen + 1] = (uint8_t)(blockIdx >> 16);
+        input[inputLen + 2] = (uint8_t)(blockIdx >> 8);
+        input[inputLen + 3] = (uint8_t)blockIdx;
+        inputLen += 4;
+
+        uint8_t uPrev[32];
+        hmacCompute(req.key, req.keyLen, input.data(), inputLen, uPrev);
+        uint8_t accumulator[32];
+        std::memcpy(accumulator, uPrev, 32);
+
+        // 用 int64 计数：iterations 取到 INT_MAX 时 int 自增会溢出成负数
+        for (int64_t j = 1; j < (int64_t)req.iterations; j++) {
+            uint8_t uCurr[32];
+            hmacCompute(req.key, req.keyLen, uPrev, 32, uCurr);
+            for (int k = 0; k < 32; k++) accumulator[k] ^= uCurr[k];
+            std::memcpy(uPrev, uCurr, 32);
+        }
+
+        int64_t remain = keyLength - offset;
+        int copyLen = remain > 32 ? 32 : (int)remain;
+        bool ok = out.write(accumulator, copyLen);
+        offset += copyLen;
+
+        secureZero(uPrev, 32);
+        secureZero(accumulator, 32);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// DeriveKey：context + 0x00 + 密钥材料做哈希，超过 32 字节用 CTR 扩展
+bool deriveKeyMaterial(const BastionRequest& req, SinkWriter& out) {
+    std::vector<uint8_t> input((size_t)req.infoLen + 1 + (size_t)req.src.memLen);
+    if (req.infoLen > 0) std::memcpy(input.data(), req.info, (size_t)req.infoLen);
+    input[req.infoLen] = 0x00;
+    if (req.src.memLen > 0) {
+        std::memcpy(input.data() + req.infoLen + 1, req.src.mem, (size_t)req.src.memLen);
+    }
 
     uint8_t baseKey[32];
     Hash h;
     hashInit(&h);
-    hashWrite(&h, input.get(), ctxLen + 1 + keyMaterialLen);
+    hashWrite(&h, input.data(), (int)input.size());
     hashSum(&h, baseKey);
-    // input 里含原始密钥材料，哈希完就没用了
-    secureZero(input.get(), ctxLen + 1 + keyMaterialLen);
+    secureZero(input.data(), input.size());
 
-    if (length <= 32) {
-        std::memcpy(out, baseKey, length);
-        secureZero(baseKey, 32);
-        return 0;
+    bool ok = true;
+    if (req.outLen <= 32) {
+        ok = out.write(baseKey, req.outLen);
+    } else {
+        BlockCipher c;
+        c.rounds = DEFAULT_ROUNDS;
+        expandKey(&c, baseKey);
+        uint8_t counter[32] = {0};
+        std::vector<uint8_t> zeros((size_t)kProcChunk, 0);
+        std::vector<uint8_t> buf((size_t)kProcChunk);
+        int64_t done = 0;
+        uint64_t baseCtr = 0;
+        while (done < req.outLen) {
+            int64_t n = (req.outLen - done) < kProcChunk ? (req.outLen - done) : kProcChunk;
+            writeU64LE(counter + 24, baseCtr);
+            ctrCrypt(c, counter, zeros.data(), buf.data(), (int)n);
+            if (!out.write(buf.data(), n)) {
+                ok = false;
+                break;
+            }
+            baseCtr += (uint64_t)((n + 31) / 32);
+            done += n;
+        }
+        secureZero(&c, sizeof(c));
+        secureZero(buf.data(), buf.size());
+    }
+    secureZero(baseKey, 32);
+    return ok;
+}
+
+// 一次执行的内部结果，processed 是输入字节数，written 是输出字节数
+struct ExecResult {
+    int32_t code = BASTION_OK;
+    int64_t processed = 0;
+    int64_t written = 0;
+};
+
+bool hasSource(const BastionRequest& r) {
+    return r.src.mem != nullptr || r.src.read != nullptr;
+}
+
+bool hasSink(const BastionRequest& r) {
+    return r.dst.mem != nullptr || r.dst.write != nullptr;
+}
+
+// 参数检查，requireSource 为 false 时只检查算法参数，供增量入口使用
+int32_t validateRequest(const BastionRequest& r, bool requireSource) {
+    if (r.structSize != sizeof(BastionRequest)) return BASTION_E_ARG;
+    if (r.alg < BASTION_ALG_BLOCK || r.alg > BASTION_ALG_RANDOM) return BASTION_E_ARG;
+    if (!hasSink(r)) return BASTION_E_ARG;
+    if (r.src.mem != nullptr && r.src.memLen < 0) return BASTION_E_ARG;
+    if (r.dst.mem != nullptr && r.dst.memCap < 0) return BASTION_E_ARG;
+    if (requireSource && r.alg != BASTION_ALG_RANDOM && r.alg != BASTION_ALG_KDF && !hasSource(r)) {
+        return BASTION_E_ARG;
+    }
+    if (r.offset < 0) return BASTION_E_ARG;
+
+    // 输出与输入重叠的规则：只有分组、CTR、XTS 和 CBC 加密允许原地处理
+    if (r.src.mem != nullptr && r.dst.mem != nullptr && r.src.mem == r.dst.mem) {
+        if (r.alg == BASTION_ALG_AEAD || r.alg == BASTION_ALG_HASH ||
+            r.alg == BASTION_ALG_MAC || r.alg == BASTION_ALG_XOF ||
+            r.alg == BASTION_ALG_KDF) {
+            return BASTION_E_ARG;
+        }
+        if (r.alg == BASTION_ALG_CBC && r.mode == BASTION_MODE_DECRYPT) {
+            return BASTION_E_ARG;
+        }
     }
 
-    // 超过 32 字节用 CTR 扩展，零计数器
-    BlockCipher c;
-    c.rounds = DEFAULT_ROUNDS;
-    expandKey(&c, baseKey);
-    uint8_t counter[32] = {0};
-    std::unique_ptr<uint8_t[]> zeros(new uint8_t[length]);
-    std::memset(zeros.get(), 0, length);
-    ctrCrypt(c, counter, zeros.get(), out, length);
-    secureZero(&c, sizeof(c));
-    secureZero(baseKey, 32);
-    return 0;
+    switch (r.alg) {
+    case BASTION_ALG_BLOCK:
+        if (r.mode != BASTION_MODE_ENCRYPT && r.mode != BASTION_MODE_DECRYPT) return BASTION_E_ARG;
+        if (r.key == nullptr || r.keyLen != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.src.mem == nullptr || r.src.memLen != (int64_t)Bastion::BLOCK_SIZE) return BASTION_E_ARG;
+        if (r.dst.mem && r.dst.memCap < (int64_t)Bastion::BLOCK_SIZE) return BASTION_E_BUFFER;
+        break;
+
+    case BASTION_ALG_CTR:
+        if (r.key == nullptr || r.keyLen != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.iv == nullptr || r.ivLen != Bastion::NONCE_SIZE) return BASTION_E_ARG;
+        break;
+
+    case BASTION_ALG_CBC:
+        if (r.mode != BASTION_MODE_ENCRYPT && r.mode != BASTION_MODE_DECRYPT) return BASTION_E_ARG;
+        if (r.key == nullptr || r.keyLen != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.iv == nullptr || r.ivLen != Bastion::BLOCK_SIZE) return BASTION_E_ARG;
+        if (r.offset != 0) return BASTION_E_UNSUPPORTED;
+        if (r.src.mem && r.mode == BASTION_MODE_DECRYPT &&
+            r.src.memLen % (int64_t)Bastion::BLOCK_SIZE != 0) return BASTION_E_DATA;
+        break;
+
+    case BASTION_ALG_XTS:
+        if (r.mode != BASTION_MODE_ENCRYPT && r.mode != BASTION_MODE_DECRYPT) return BASTION_E_ARG;
+        if (r.key == nullptr || r.keyLen != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.key2 == nullptr || r.key2Len != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.offset != 0) return BASTION_E_UNSUPPORTED;
+        break;
+
+    case BASTION_ALG_AEAD:
+        if (r.mode != BASTION_MODE_SEAL && r.mode != BASTION_MODE_OPEN) return BASTION_E_ARG;
+        if (r.key == nullptr || r.keyLen != Bastion::KEY_SIZE) return BASTION_E_ARG;
+        if (r.iv == nullptr || r.ivLen != Bastion::NONCE_SIZE) return BASTION_E_ARG;
+        if (r.ad == nullptr && r.adLen > 0) return BASTION_E_ARG;
+        if (r.adLen < 0) return BASTION_E_ARG;
+        if (r.mode == BASTION_MODE_SEAL) {
+            if (r.outTag != nullptr && r.outTagLen < (int32_t)Bastion::TAG_SIZE) return BASTION_E_ARG;
+        } else {
+            if (r.tag != nullptr && r.tagLen != (int32_t)Bastion::TAG_SIZE) return BASTION_E_ARG;
+            if (r.tag == nullptr) {
+                // 标签跟在密文尾部时只有内存输入能定位
+                if (r.src.mem == nullptr || r.src.memLen < (int64_t)Bastion::TAG_SIZE) {
+                    return BASTION_E_ARG;
+                }
+                // 分块解密路径读不到尾部标签，输出也必须落在内存里走一次性验签
+                if (r.dst.mem == nullptr) return BASTION_E_ARG;
+            }
+        }
+        break;
+
+    case BASTION_ALG_HASH:
+        break;
+
+    case BASTION_ALG_XOF:
+        if (r.outLen <= 0) return BASTION_E_ARG;
+        break;
+
+    case BASTION_ALG_MAC:
+        // HMAC 密钥长度不固定，超过 32 字节时内部先做一次哈希
+        if (r.keyLen < 0) return BASTION_E_ARG;
+        if (r.key == nullptr && r.keyLen > 0) return BASTION_E_ARG;
+        break;
+
+    case BASTION_ALG_KDF:
+        if (r.outLen <= 0) return BASTION_E_ARG;
+        if (r.mode == BASTION_MODE_HKDF) {
+            if (r.keyLen < 0 || (r.key == nullptr && r.keyLen > 0)) return BASTION_E_ARG;
+            // 负长度不能进内部分配与拼接，saltLen 为负会让 PBKDF2 的输入缓冲计算出错
+            if (r.saltLen < 0 || (r.salt == nullptr && r.saltLen > 0)) return BASTION_E_ARG;
+            if (r.infoLen < 0 || (r.info == nullptr && r.infoLen > 0)) return BASTION_E_ARG;
+            if (r.outLen > 255 * 32) return BASTION_E_ARG;
+        } else if (r.mode == BASTION_MODE_PBKDF2) {
+            if (r.key == nullptr || r.keyLen <= 0) return BASTION_E_ARG;
+            if (r.saltLen < 0 || (r.salt == nullptr && r.saltLen > 0)) return BASTION_E_ARG;
+            // 内部按 saltLen+4 拼 salt||BE32(块号)，saltLen 接近 INT_MAX 时 int 加法会溢出
+            if (r.saltLen > (std::numeric_limits<int>::max)() - 4) return BASTION_E_ARG;
+            if (r.iterations < 1) return BASTION_E_ARG;
+            if (r.outLen > (int64_t)0x7FFFFFFF - 31) return BASTION_E_ARG;
+        } else if (r.mode == BASTION_MODE_DERIVE) {
+            if (r.info == nullptr || r.infoLen < 0) return BASTION_E_ARG;
+            if (r.src.mem == nullptr || r.src.memLen < 0) return BASTION_E_ARG;
+            if ((int64_t)r.infoLen > (int64_t)0x7FFFFFFF - 1 - r.src.memLen) return BASTION_E_ARG;
+        } else {
+            return BASTION_E_ARG;
+        }
+        break;
+
+    case BASTION_ALG_RANDOM:
+        if (r.mode == BASTION_MODE_RANDOM_BYTES) {
+            if (r.outLen < 0) return BASTION_E_ARG;
+        } else if (r.mode == BASTION_MODE_RANDOM_NONCE) {
+            if (r.dst.mem && r.dst.memCap < (int64_t)Bastion::NONCE_SIZE) return BASTION_E_BUFFER;
+        } else if (r.mode == BASTION_MODE_RANDOM_HEALTH) {
+            if (r.dst.mem == nullptr || r.dst.memCap < 1) return BASTION_E_ARG;
+        } else {
+            return BASTION_E_ARG;
+        }
+        break;
+
+    default:
+        return BASTION_E_ARG;
+    }
+    return BASTION_OK;
+}
+
+// 用分块处理器跑完整个输入
+ExecResult runProc(StreamProc* proc, const BastionRequest& r) {
+    ExecResult res;
+    if (proc == nullptr) {
+        res.code = BASTION_E_UNSUPPORTED;
+        return res;
+    }
+
+    // 内存输入不用再开 4MB 中转缓冲，直接把整块交给处理器
+    if (r.src.mem != nullptr) {
+        if (r.src.memLen > 0 && !proc->update(r.src.mem, r.src.memLen)) {
+            res.code = proc->out.error != BASTION_OK ? proc->out.error : BASTION_E_IO;
+        } else {
+            res.processed = r.src.memLen;
+        }
+        if (res.code == BASTION_OK) res.code = proc->finish();
+        res.written = proc->out.written;
+        return res;
+    }
+
+    SourceReader reader;
+    reader.init(r.src);
+    std::vector<uint8_t> buf((size_t)kStreamChunk);
+    while (true) {
+        bool eof = false;
+        int64_t n = reader.read(buf.data(), kStreamChunk, eof);
+        if (n < 0) {
+            res.code = BASTION_E_IO;
+            break;
+        }
+        if (n > 0) {
+            if (!proc->update(buf.data(), n)) {
+                res.code = proc->out.error != BASTION_OK ? proc->out.error : BASTION_E_IO;
+                break;
+            }
+            res.processed += n;
+        }
+        if (eof) break;
+    }
+    if (res.code == BASTION_OK) res.code = proc->finish();
+    res.written = proc->out.written;
+    return res;
+}
+
+ExecResult executeRequest(const BastionRequest& r) {
+    ExecResult res;
+
+    switch (r.alg) {
+    case BASTION_ALG_BLOCK: {
+        BlockCipher c;
+        c.rounds = DEFAULT_ROUNDS;
+        expandKey(&c, r.key);
+        uint8_t out[Bastion::BLOCK_SIZE];
+        if (r.mode == BASTION_MODE_ENCRYPT) {
+            blockEncrypt(r.src.mem, out, c);
+        } else {
+            blockDecrypt(r.src.mem, out, c);
+        }
+        secureZero(&c, sizeof(c));
+        SinkWriter w;
+        w.sink = r.dst;
+        if (!w.write(out, Bastion::BLOCK_SIZE)) res.code = w.error;
+        res.processed = Bastion::BLOCK_SIZE;
+        res.written = w.written;
+        return res;
+    }
+
+    case BASTION_ALG_CTR: {
+        BlockCipher c;
+        c.rounds = DEFAULT_ROUNDS;
+        expandKey(&c, r.key);
+        uint8_t counter[32] = {0};
+        std::memcpy(counter, r.iv, 24);
+
+        if (r.src.mem != nullptr && r.dst.mem != nullptr) {
+            // 两头都在内存里就直接原地异或，省掉一次拷贝
+            if (r.dst.memCap < r.src.memLen) {
+                secureZero(&c, sizeof(c));
+                res.code = BASTION_E_BUFFER;
+                return res;
+            }
+            ctrCryptAt(c, counter, (uint64_t)r.offset, r.src.mem, r.dst.mem, r.src.memLen);
+            res.processed = r.src.memLen;
+            res.written = r.src.memLen;
+        } else {
+            CtrProc proc(r);
+            res = runProc(&proc, r);
+        }
+        secureZero(&c, sizeof(c));
+        return res;
+    }
+
+    case BASTION_ALG_CBC: {
+        // 超过 int 能表示的长度就交给分块处理器，避免长度截断
+        if (r.src.mem != nullptr && r.dst.mem != nullptr && r.src.memLen <= 0x7FFFFFFF) {
+            BlockCipher c;
+            c.rounds = DEFAULT_ROUNDS;
+            expandKey(&c, r.key);
+            int64_t outLen = 0;
+            bool ok;
+            if (r.mode == BASTION_MODE_ENCRYPT) {
+                // 输出最多比输入多一个填充块
+                if (r.dst.memCap < ((r.src.memLen / 32) + 1) * 32) {
+                    secureZero(&c, sizeof(c));
+                    res.code = BASTION_E_BUFFER;
+                    return res;
+                }
+                ok = cbcEncryptBuffer(c, r.iv, r.src.mem, (int)r.src.memLen, r.dst.mem, &outLen);
+            } else {
+                if (r.dst.memCap < r.src.memLen) {
+                    secureZero(&c, sizeof(c));
+                    res.code = BASTION_E_BUFFER;
+                    return res;
+                }
+                ok = cbcDecryptBuffer(c, r.iv, r.src.mem, (int)r.src.memLen, r.dst.mem, &outLen);
+            }
+            secureZero(&c, sizeof(c));
+            res.processed = r.src.memLen;
+            res.written = ok ? outLen : 0;
+            if (!ok) res.code = BASTION_E_DATA;
+            return res;
+        }
+        StreamProc* proc = (r.mode == BASTION_MODE_ENCRYPT)
+                               ? static_cast<StreamProc*>(new CbcEncProc(r))
+                               : static_cast<StreamProc*>(new CbcDecProc(r));
+        res = runProc(proc, r);
+        delete proc;
+        return res;
+    }
+
+    case BASTION_ALG_XTS: {
+        if (r.src.mem != nullptr && r.dst.mem != nullptr && r.src.memLen <= 0x7FFFFFFF) {
+            if (r.src.memLen < (int64_t)Bastion::BLOCK_SIZE) {
+                res.code = BASTION_E_ARG;
+                return res;
+            }
+            if (r.dst.memCap < r.src.memLen) {
+                res.code = BASTION_E_BUFFER;
+                return res;
+            }
+            BlockCipher c1, c2;
+            c1.rounds = DEFAULT_ROUNDS;
+            c2.rounds = DEFAULT_ROUNDS;
+            expandKey(&c1, r.key);
+            expandKey(&c2, r.key2);
+            xtsProcess(c1, c2, r.src.mem, (int)r.src.memLen, r.sector,
+                       r.mode == BASTION_MODE_ENCRYPT, r.dst.mem);
+            secureZero(&c1, sizeof(c1));
+            secureZero(&c2, sizeof(c2));
+            res.processed = r.src.memLen;
+            res.written = r.src.memLen;
+            return res;
+        }
+        XtsProc proc(r);
+        return runProc(&proc, r);
+    }
+
+    case BASTION_ALG_AEAD: {
+        if (r.mode == BASTION_MODE_SEAL) {
+            if (r.src.mem != nullptr && r.dst.mem != nullptr && r.src.memLen <= 0x7FFFFFFF) {
+                int64_t need = r.src.memLen + (r.outTag ? 0 : (int64_t)Bastion::TAG_SIZE);
+                if (r.dst.memCap < need) {
+                    res.code = BASTION_E_BUFFER;
+                    return res;
+                }
+                uint8_t encKey[32], macKey[32];
+                deriveAEADKeys(r.key, r.keyLen, r.iv, r.ivLen, encKey, macKey);
+                BlockCipher c;
+                c.rounds = DEFAULT_ROUNDS;
+                expandKey(&c, encKey);
+                uint8_t counter[32] = {0};
+                std::memcpy(counter, r.iv, 24);
+                ctrCryptAt(c, counter, (uint64_t)r.offset, r.src.mem, r.dst.mem, r.src.memLen);
+                secureZero(&c, sizeof(c));
+
+                uint8_t tag[Bastion::TAG_SIZE];
+                aeadComputeTag(macKey, r.ad, r.adLen, r.dst.mem, (int)r.src.memLen, tag);
+                if (r.outTag != nullptr) {
+                    std::memcpy(r.outTag, tag, Bastion::TAG_SIZE);
+                } else {
+                    std::memcpy(r.dst.mem + r.src.memLen, tag, Bastion::TAG_SIZE);
+                }
+                secureZero(encKey, 32);
+                secureZero(macKey, 32);
+                secureZero(tag, sizeof(tag));
+                res.processed = r.src.memLen;
+                res.written = need;
+                return res;
+            }
+            AeadSealProc proc(r);
+            return runProc(&proc, r);
+        }
+
+        // AEAD 解密：内存里先验标签再解密，回调输入边解边验
+        if (r.src.mem != nullptr && r.dst.mem != nullptr && r.src.memLen <= 0x7FFFFFFF) {
+            const uint8_t* tagPtr = r.tag;
+            int64_t ctLen = r.src.memLen;
+            if (tagPtr == nullptr) {
+                ctLen -= (int64_t)Bastion::TAG_SIZE;
+                tagPtr = r.src.mem + ctLen;
+            }
+            if (r.dst.memCap < ctLen) {
+                res.code = BASTION_E_BUFFER;
+                return res;
+            }
+
+            uint8_t encKey[32], macKey[32];
+            deriveAEADKeys(r.key, r.keyLen, r.iv, r.ivLen, encKey, macKey);
+            uint8_t actualTag[Bastion::TAG_SIZE];
+            aeadComputeTag(macKey, r.ad, r.adLen, r.src.mem, (int)ctLen, actualTag);
+            if (!constantTimeCompare(actualTag, tagPtr, Bastion::TAG_SIZE)) {
+                secureZero(encKey, 32);
+                secureZero(macKey, 32);
+                res.code = BASTION_AUTH_FAIL;
+                return res;
+            }
+
+            BlockCipher c;
+            c.rounds = DEFAULT_ROUNDS;
+            expandKey(&c, encKey);
+            uint8_t counter[32] = {0};
+            std::memcpy(counter, r.iv, 24);
+            ctrCryptAt(c, counter, (uint64_t)r.offset, r.src.mem, r.dst.mem, ctLen);
+            secureZero(&c, sizeof(c));
+            secureZero(encKey, 32);
+            secureZero(macKey, 32);
+            res.processed = ctLen;
+            res.written = ctLen;
+            return res;
+        }
+        AeadOpenProc proc(r);
+        return runProc(&proc, r);
+    }
+
+    case BASTION_ALG_HASH: {
+        if (r.src.mem != nullptr) {
+            uint8_t digest[32];
+            Hash h;
+            hashInit(&h);
+            hashWrite64(&h, r.src.mem, r.src.memLen);
+            hashSum(&h, digest);
+            SinkWriter w;
+            w.sink = r.dst;
+            if (!w.write(digest, 32)) res.code = w.error;
+            res.processed = r.src.memLen;
+            res.written = w.written;
+            return res;
+        }
+        HashProc proc(r);
+        return runProc(&proc, r);
+    }
+
+    case BASTION_ALG_XOF: {
+        XofProc proc(r);
+        if (r.src.mem != nullptr) {
+            if (r.src.memLen > 0 && !proc.update(r.src.mem, r.src.memLen)) {
+                res.code = BASTION_E_IO;
+                return res;
+            }
+            res.processed = r.src.memLen;
+            res.code = proc.finish();
+            res.written = proc.out.written;
+            return res;
+        }
+        return runProc(&proc, r);
+    }
+
+    case BASTION_ALG_MAC: {
+        if (r.src.mem != nullptr) {
+            uint8_t mac[32];
+            hmacCompute(r.key, r.keyLen, r.src.mem, r.src.memLen, mac);
+            SinkWriter w;
+            w.sink = r.dst;
+            if (!w.write(mac, 32)) res.code = w.error;
+            res.processed = r.src.memLen;
+            res.written = w.written;
+            return res;
+        }
+        MacProc proc(r);
+        return runProc(&proc, r);
+    }
+
+    case BASTION_ALG_KDF: {
+        SinkWriter w;
+        w.sink = r.dst;
+        bool ok = false;
+        if (r.mode == BASTION_MODE_HKDF) {
+            ok = hkdfDerive(r, w);
+        } else if (r.mode == BASTION_MODE_PBKDF2) {
+            ok = pbkdf2Derive(r, w);
+        } else {
+            ok = deriveKeyMaterial(r, w);
+        }
+        res.processed = r.src.memLen;
+        res.written = w.written;
+        if (!ok) res.code = w.error != BASTION_OK ? w.error : BASTION_E_BUFFER;
+        return res;
+    }
+
+    case BASTION_ALG_RANDOM: {
+        if (r.mode == BASTION_MODE_RANDOM_HEALTH) {
+            int kat = 0, continuous = 0;
+            // memCap 超过 int 上限时先夹住，避免截断成负数
+            int detailCap = r.dst.memCap > 0x7FFFFFFF ? 0x7FFFFFFF : (int)r.dst.memCap;
+            runHealthTestInternal(&kat, &continuous, reinterpret_cast<char*>(r.dst.mem), detailCap);
+            // 两个检测结果打包进 processed，最低位是 KAT，次低位是连续输出检测
+            res.processed = (kat != 0 ? 1 : 0) | (continuous != 0 ? 2 : 0);
+            res.written = 0;
+            return res;
+        }
+
+        int64_t len = (r.mode == BASTION_MODE_RANDOM_NONCE) ? (int64_t)Bastion::NONCE_SIZE : r.outLen;
+        if (len <= 0) {
+            res.written = 0;
+            return res;
+        }
+        if (r.dst.mem != nullptr) {
+            if (r.dst.memCap < len) {
+                res.code = BASTION_E_BUFFER;
+                return res;
+            }
+            int64_t done = 0;
+            while (done < len) {
+                int n = (len - done) > kProcChunk ? (int)kProcChunk : (int)(len - done);
+                randomBytesInternal(r.dst.mem + done, n);
+                done += n;
+            }
+            res.processed = len;
+            res.written = len;
+            return res;
+        }
+        std::vector<uint8_t> buf((size_t)kProcChunk);
+        SinkWriter w;
+        w.sink = r.dst;
+        int64_t done = 0;
+        while (done < len) {
+            int n = (len - done) > kProcChunk ? (int)kProcChunk : (int)(len - done);
+            randomBytesInternal(buf.data(), n);
+            if (!w.write(buf.data(), n)) {
+                res.code = w.error;
+                break;
+            }
+            done += n;
+        }
+        secureZero(buf.data(), buf.size());
+        res.processed = done;
+        res.written = w.written;
+        return res;
+    }
+
+    default:
+        res.code = BASTION_E_ARG;
+        return res;
+    }
+}
+
+// 增量入口只支持本身就能分块的算法
+StreamProc* createProc(const BastionRequest& r) {
+    switch (r.alg) {
+    case BASTION_ALG_CTR:  return new CtrProc(r);
+    case BASTION_ALG_CBC:
+        return (r.mode == BASTION_MODE_ENCRYPT)
+                   ? static_cast<StreamProc*>(new CbcEncProc(r))
+                   : static_cast<StreamProc*>(new CbcDecProc(r));
+    case BASTION_ALG_XTS:  return new XtsProc(r);
+    case BASTION_ALG_AEAD:
+        return (r.mode == BASTION_MODE_SEAL)
+                   ? static_cast<StreamProc*>(new AeadSealProc(r))
+                   : static_cast<StreamProc*>(new AeadOpenProc(r));
+    case BASTION_ALG_HASH: return new HashProc(r);
+    case BASTION_ALG_XOF:  return new XofProc(r);
+    case BASTION_ALG_MAC:  return new MacProc(r);
+    default:               return nullptr;
+    }
+}
+
+} // namespace
+
+// 增量上下文，内部只持有一个分块处理器
+struct BastionCtx {
+    StreamProc* proc;
+    int32_t alg;
+    int64_t processed;
+    int64_t* outLen;
+    bool finished;
+    bool failed;
+};
+
+extern "C" {
+
+BASTION_API BastionResult Bastion_Execute(const BastionRequest* req) {
+    BastionResult res;
+    res.code = BASTION_OK;
+    res.reserved = 0;
+    res.processed = 0;
+
+    if (req == nullptr) {
+        res.code = BASTION_E_ARG;
+        return res;
+    }
+    int32_t v = validateRequest(*req, true);
+    if (v != BASTION_OK) {
+        res.code = v;
+        return res;
+    }
+
+    ExecResult er = executeRequest(*req);
+    res.code = er.code;
+    res.processed = er.processed;
+    if (req->dst.outLen != nullptr) *req->dst.outLen = er.written;
+    return res;
+}
+
+BASTION_API int32_t Bastion_Begin(const BastionRequest* req, BastionCtx** ctx) {
+    if (ctx == nullptr) return BASTION_E_ARG;
+    *ctx = nullptr;
+    if (req == nullptr) return BASTION_E_ARG;
+    int32_t v = validateRequest(*req, false);
+    if (v != BASTION_OK) return v;
+
+    // 回调模式下标签必须单独给，密文尾部定位不了
+    if (req->alg == BASTION_ALG_AEAD && req->mode == BASTION_MODE_OPEN && req->tag == nullptr) {
+        return BASTION_E_ARG;
+    }
+
+    StreamProc* proc = createProc(*req);
+    if (proc == nullptr) return BASTION_E_UNSUPPORTED;
+
+    BastionCtx* c = new (std::nothrow) BastionCtx;
+    if (c == nullptr) {
+        delete proc;
+        return BASTION_E_ARG;
+    }
+    c->proc = proc;
+    c->alg = req->alg;
+    c->processed = 0;
+    c->outLen = req->dst.outLen;
+    c->finished = false;
+    c->failed = false;
+    *ctx = c;
+    return BASTION_OK;
+}
+
+BASTION_API BastionResult Bastion_Update(BastionCtx* ctx, const BastionSource* src) {
+    BastionResult res;
+    res.code = BASTION_OK;
+    res.reserved = 0;
+    res.processed = 0;
+
+    if (ctx == nullptr || src == nullptr) {
+        res.code = BASTION_E_ARG;
+        return res;
+    }
+    if (ctx->finished || ctx->failed) {
+        res.code = BASTION_E_STATE;
+        return res;
+    }
+    if (src->mem == nullptr && src->read == nullptr) {
+        res.code = BASTION_E_ARG;
+        return res;
+    }
+
+    // 内存输入直接交给处理器，不再经过中间缓冲
+    if (src->mem != nullptr) {
+        if (src->memLen < 0) {
+            res.code = BASTION_E_ARG;
+            return res;
+        }
+        if (src->memLen > 0 && !ctx->proc->update(src->mem, src->memLen)) {
+            ctx->failed = true;
+            res.code = ctx->proc->out.error != BASTION_OK ? ctx->proc->out.error : BASTION_E_IO;
+            return res;
+        }
+        ctx->processed += src->memLen;
+        res.processed = ctx->processed;
+        return res;
+    }
+
+    SourceReader reader;
+    reader.init(*src);
+    std::vector<uint8_t> buf((size_t)kStreamChunk);
+    while (true) {
+        bool eof = false;
+        int64_t n = reader.read(buf.data(), kStreamChunk, eof);
+        if (n < 0) {
+            ctx->failed = true;
+            res.code = BASTION_E_IO;
+            return res;
+        }
+        if (n > 0) {
+            if (!ctx->proc->update(buf.data(), n)) {
+                ctx->failed = true;
+                res.code = ctx->proc->out.error != BASTION_OK ? ctx->proc->out.error : BASTION_E_IO;
+                return res;
+            }
+            ctx->processed += n;
+        }
+        if (eof) break;
+    }
+    res.processed = ctx->processed;
+    return res;
+}
+
+BASTION_API BastionResult Bastion_Finish(BastionCtx* ctx) {
+    BastionResult res;
+    res.code = BASTION_OK;
+    res.reserved = 0;
+    res.processed = 0;
+
+    if (ctx == nullptr) {
+        res.code = BASTION_E_ARG;
+        return res;
+    }
+    if (ctx->finished || ctx->failed) {
+        res.code = BASTION_E_STATE;
+        return res;
+    }
+
+    res.code = ctx->proc->finish();
+    ctx->finished = true;
+    int64_t written = ctx->proc->out.written;
+    if (ctx->outLen != nullptr) *ctx->outLen = written;
+    // 增量收尾的 processed 表示最终输出字节数
+    res.processed = written;
+    return res;
+}
+
+BASTION_API void Bastion_Free(BastionCtx* ctx) {
+    if (ctx == nullptr) return;
+    delete ctx->proc;
+    delete ctx;
 }
 
 } // extern "C"

@@ -163,6 +163,7 @@
   <ItemGroup>
     <ClCompile Include="Bastion.cpp" />
     <ClCompile Include="Bastion_simd.cpp" />
+    <ClCompile Include="BastionRandom.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="BastionLib.rc" />

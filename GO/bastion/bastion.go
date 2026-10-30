@@ -3,7 +3,6 @@
 package bastion
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
@@ -16,21 +15,21 @@ import (
 
 // 常量
 
-const BlockSize = 32 // 256 位分组
+const blockSize = 32 // 256 位分组
 
-const NonceSize = 24 // 192 位 nonce，CTR/AEAD 用
+const nonceSize = 24 // 192 位 nonce，CTR/AEAD 用
 
 const ctrCounterSize = 24 // counter 块中 nonce 占 24 字节，后 8 字节为计数器
 
 const (
 	gcmNonceSize = 24 // 192 位 nonce
-	GCMTagSize   = 16 // 128 位认证标签，半轮 Bastion 置换 HMAC
+	tagSize      = 16 // 128 位认证标签，半轮 Bastion 置换 HMAC
 )
 
-const hmacBlockSize = 32 // 256 位块
+const hmacBlockSize = hashBlockSize // HMAC 密钥块按哈希压缩块长度补零
 
 const (
-	hashBlockSize = 32 // 256 位块
+	hashBlockSize = 64 // 512 位压缩块
 	hashSize      = 32 // 256 位摘要
 )
 
@@ -41,7 +40,7 @@ const (
 const defaultRounds = 16 // 默认轮数
 
 // 32字节块拆成8个uint32
-const blockWords = BlockSize / 4
+const blockWords = blockSize / 4
 
 // maxRoundKeys 够放下输入白化 + 16轮 + 输出白化
 const maxRoundKeys = (defaultRounds + 2) * 4
@@ -60,44 +59,44 @@ const maxEmptyReads = 100
 // GF(2^8) 不可约多项式: x^8 + x^5 + x^3 + x^2 + 1 (0x12D)
 const gf8Poly byte = 0x2D
 
-// 固定旋转常数，改一个安全性就变了
+// 固定旋转常数，是这套算法的核心"配方"，改一个安全性就变了
 // G_Mix: 主扩散旋转
 const (
-	GM_R1 = 13
-	GM_R2 = 19
-	GM_R3 = 23
-	GM_R4 = 29
+	gmR1 = 13
+	gmR2 = 19
+	gmR3 = 23
+	gmR4 = 29
 )
 
-// G_Mix: 加法旋转绑定
+// G_Mix: 加法旋转绑定（消除单轮差分权重=0路径）
 const (
-	GM_R5 = 7  // 与GM_R1=13互补
-	GM_R6 = 11
-	GM_R7 = 5
-	GM_R8 = 15
+	gmR5 = 7 // 与GM_R1=13互补
+	gmR6 = 11
+	gmR7 = 5
+	gmR8 = 15
 )
 
 // H_Mix: 辅助扩散旋转
 const (
-	HM_R1 = 9
-	HM_R2 = 17
-	HM_R3 = 21
-	HM_R4 = 27
+	hmR1 = 9
+	hmR2 = 17
+	hmR3 = 21
+	hmR4 = 27
 )
 
 // H_Mix: 加法旋转绑定
 const (
-	HM_R5 = 3  // 与HM_R1=9互补
-	HM_R6 = 11
-	HM_R7 = 7
-	HM_R8 = 13
+	hmR5 = 3 // 与HM_R1=9互补
+	hmR6 = 11
+	hmR7 = 7
+	hmR8 = 13
 )
 
-// G_Mix: 折回XOR旋转常数
-const GM_R9 = 17
+// G_Mix: 折回XOR旋转常数（s4→s0短路反馈，打破单向数据流）
+const gmR9 = 17
 
 // H_Mix: 折回XOR旋转常数
-const HM_R9 = 25
+const hmR9 = 25
 
 // 全局变量与初始化
 
@@ -136,9 +135,41 @@ var roundConstants = [defaultRounds][8]uint32{
 	{0x1BFEDF72, 0x429B023D, 0x37D0D724, 0xD00A1248, 0xDB0FEAD3, 0x49F1C09B, 0x075372C9, 0x80991B7B},
 }
 
-// 末块封口常数（π 派生），标记最后一块，阻断长度扩展
+// 末块封口常数（π 派生的固定常数）
+// 末块压缩时加进待加密的链值，标记这是最后一块，阻断长度扩展
 var finalConst = [8]uint32{
 	0x8F02C1BA, 0xB7ED2F35, 0x61711891, 0xDE7A9041, 0x758EDD75, 0x47708A47, 0x07B0E7A5, 0x4B91FB25,
+}
+
+// hashSealT 4 条链共用的末块封口常数，按 [字][链] 布局
+var hashSealT = [8][4]uint32{
+	{finalConst[0], finalConst[0], finalConst[0], finalConst[0]},
+	{finalConst[1], finalConst[1], finalConst[1], finalConst[1]},
+	{finalConst[2], finalConst[2], finalConst[2], finalConst[2]},
+	{finalConst[3], finalConst[3], finalConst[3], finalConst[3]},
+	{finalConst[4], finalConst[4], finalConst[4], finalConst[4]},
+	{finalConst[5], finalConst[5], finalConst[5], finalConst[5]},
+	{finalConst[6], finalConst[6], finalConst[6], finalConst[6]},
+	{finalConst[7], finalConst[7], finalConst[7], finalConst[7]},
+}
+
+// hashFeedConst 前馈常数：π 十六进制小数第 129–136 个字（紧接 128 个轮常数之后）
+// 前馈改为异或 (旧链值 + 常数)，使置换输出为 0 时不再直接得到不动点
+var hashFeedConst = [8]uint32{
+	0x25D479D8, 0xF6E8DEF7, 0xE3FE501A, 0xB6794C3B,
+	0x976CE0BD, 0x04C006BA, 0xC1A94FB6, 0x409F60C4,
+}
+
+// hashFeedT 4 条链共用的前馈常数，按 [字][链] 布局
+var hashFeedT = [8][4]uint32{
+	{hashFeedConst[0], hashFeedConst[0], hashFeedConst[0], hashFeedConst[0]},
+	{hashFeedConst[1], hashFeedConst[1], hashFeedConst[1], hashFeedConst[1]},
+	{hashFeedConst[2], hashFeedConst[2], hashFeedConst[2], hashFeedConst[2]},
+	{hashFeedConst[3], hashFeedConst[3], hashFeedConst[3], hashFeedConst[3]},
+	{hashFeedConst[4], hashFeedConst[4], hashFeedConst[4], hashFeedConst[4]},
+	{hashFeedConst[5], hashFeedConst[5], hashFeedConst[5], hashFeedConst[5]},
+	{hashFeedConst[6], hashFeedConst[6], hashFeedConst[6], hashFeedConst[6]},
+	{hashFeedConst[7], hashFeedConst[7], hashFeedConst[7], hashFeedConst[7]},
 }
 
 func init() {
@@ -217,7 +248,7 @@ func gf8Inv(a byte) byte {
 	return result
 }
 
-// affineBastion Bastion 仿射变换
+// affineBastion Bastion 仿射变换，非循环矩阵 v2 改进版
 func affineBastion(x byte) byte {
 	b0 := int((x >> 0) & 1)
 	b1 := int((x >> 1) & 1)
@@ -258,25 +289,23 @@ func sboxWordApply32(v uint32) uint32 {
 
 // 分组密码核心
 
-// BlockCipher Bastion 分组密码实例
-type BlockCipher struct {
+// blockCipher Bastion 分组密码实例
+type blockCipher struct {
 	rounds    int
 	roundKeys [(defaultRounds + 2) * 4]uint64 // (rounds+2)*4 个uint64：输入白化 + 16轮 + 输出白化
 }
 
-// NewCipher 创建 Bastion 分组密码实例，仅支持 32 字节密钥
-func NewCipher(key []byte) (*BlockCipher, error) {
+// newCipher 创建 Bastion 分组密码实例，仅支持 32 字节密钥
+func newCipher(key []byte) (*blockCipher, error) {
 	if len(key) != 32 {
 		return nil, fmt.Errorf("bastion: invalid key size %d (must be 32 bytes)", len(key))
 	}
-	c := &BlockCipher{
+	c := &blockCipher{
 		rounds: defaultRounds,
 	}
 	c.expandKey(key)
 	return c, nil
 }
-
-func (c *BlockCipher) BlockSize() int { return BlockSize }
 
 // encryptBlockInline 在寄存器变量上跑完整加密，供 Encrypt 和 cbcEncryptBlock 复用
 func encryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys *[maxRoundKeys]uint64) (uint32, uint32, uint32, uint32, uint32, uint32, uint32, uint32) {
@@ -292,79 +321,79 @@ func encryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys 
 
 	ki := 4
 	for r := 0; r < rounds; r++ {
-		// ColumnMix：奇偶轮交替 G/H Mix
-			if r&1 == 0 {
-					// G_Mix(0,2,4,6) + G_Mix(1,3,5,7)
-					s0 += rotr32(s2, GM_R5)
-					s1 += rotr32(s3, GM_R5)
-					s6 ^= s0
-					s7 ^= s1
-					s6 = rotr32(s6, GM_R1)
-					s7 = rotr32(s7, GM_R1)
+		// ColumnMix：奇偶轮交替G/H Mix（全部在 uint32 寄存器变量上操作）
+		if r&1 == 0 {
+			// G_Mix(0,2,4,6) + G_Mix(1,3,5,7)（旋转加法绑定）
+			s0 += rotr32(s2, gmR5)
+			s1 += rotr32(s3, gmR5)
+			s6 ^= s0
+			s7 ^= s1
+			s6 = rotr32(s6, gmR1)
+			s7 = rotr32(s7, gmR1)
 
-					s4 += rotr32(s6, GM_R6)
-					s5 += rotr32(s7, GM_R6)
-					s2 ^= s4
-					s3 ^= s5
-					s2 = rotr32(s2, GM_R2)
-					s3 = rotr32(s3, GM_R2)
+			s4 += rotr32(s6, gmR6)
+			s5 += rotr32(s7, gmR6)
+			s2 ^= s4
+			s3 ^= s5
+			s2 = rotr32(s2, gmR2)
+			s3 = rotr32(s3, gmR2)
 
-					// 折回XOR
-					s0 ^= rotr32(s4, GM_R9)
-					s1 ^= rotr32(s5, GM_R9)
+			// 折回XOR：s4→s0短路反馈，打破单向数据流
+			s0 ^= rotr32(s4, gmR9)
+			s1 ^= rotr32(s5, gmR9)
 
-					s0 += rotr32(s2, GM_R7)
-					s1 += rotr32(s3, GM_R7)
-					s6 ^= s0
-					s7 ^= s1
-					s6 = rotr32(s6, GM_R3)
-					s7 = rotr32(s7, GM_R3)
+			s0 += rotr32(s2, gmR7)
+			s1 += rotr32(s3, gmR7)
+			s6 ^= s0
+			s7 ^= s1
+			s6 = rotr32(s6, gmR3)
+			s7 = rotr32(s7, gmR3)
 
-					s4 += rotr32(s6, GM_R8)
-					s5 += rotr32(s7, GM_R8)
-					s2 ^= s4
-					s3 ^= s5
-					s2 = rotr32(s2, GM_R4)
-					s3 = rotr32(s3, GM_R4)
-				} else {
-					// H_Mix(0,2,4,6) + H_Mix(1,3,5,7)
-					s0 += rotr32(s2, HM_R5)
-					s1 += rotr32(s3, HM_R5)
-					s6 ^= s0
-					s7 ^= s1
-					s6 = rotr32(s6, HM_R1)
-					s7 = rotr32(s7, HM_R1)
+			s4 += rotr32(s6, gmR8)
+			s5 += rotr32(s7, gmR8)
+			s2 ^= s4
+			s3 ^= s5
+			s2 = rotr32(s2, gmR4)
+			s3 = rotr32(s3, gmR4)
+		} else {
+			// H_Mix(0,2,4,6) + H_Mix(1,3,5,7)（旋转加法绑定）
+			s0 += rotr32(s2, hmR5)
+			s1 += rotr32(s3, hmR5)
+			s6 ^= s0
+			s7 ^= s1
+			s6 = rotr32(s6, hmR1)
+			s7 = rotr32(s7, hmR1)
 
-					s4 += rotr32(s6, HM_R6)
-					s5 += rotr32(s7, HM_R6)
-					s2 ^= s4
-					s3 ^= s5
-					s2 = rotr32(s2, HM_R2)
-					s3 = rotr32(s3, HM_R2)
+			s4 += rotr32(s6, hmR6)
+			s5 += rotr32(s7, hmR6)
+			s2 ^= s4
+			s3 ^= s5
+			s2 = rotr32(s2, hmR2)
+			s3 = rotr32(s3, hmR2)
 
-					// 折回XOR
-					s0 ^= rotr32(s4, HM_R9)
-					s1 ^= rotr32(s5, HM_R9)
+			// 折回XOR：s4→s0短路反馈
+			s0 ^= rotr32(s4, hmR9)
+			s1 ^= rotr32(s5, hmR9)
 
-					s0 += rotr32(s2, HM_R7)
-					s1 += rotr32(s3, HM_R7)
-					s6 ^= s0
-					s7 ^= s1
-					s6 = rotr32(s6, HM_R3)
-					s7 = rotr32(s7, HM_R3)
+			s0 += rotr32(s2, hmR7)
+			s1 += rotr32(s3, hmR7)
+			s6 ^= s0
+			s7 ^= s1
+			s6 = rotr32(s6, hmR3)
+			s7 = rotr32(s7, hmR3)
 
-					s4 += rotr32(s6, HM_R8)
-					s5 += rotr32(s7, HM_R8)
-					s2 ^= s4
-					s3 ^= s5
-					s2 = rotr32(s2, HM_R4)
-					s3 = rotr32(s3, HM_R4)
-				}
+			s4 += rotr32(s6, hmR8)
+			s5 += rotr32(s7, hmR8)
+			s2 ^= s4
+			s3 ^= s5
+			s2 = rotr32(s2, hmR4)
+			s3 = rotr32(s3, hmR4)
+		}
 
 		// ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
 		s0, s1, s2, s3, s4, s5, s6, s7 = s2, s5, s7, s6, s3, s4, s0, s1
 
-		// AddRoundKey
+		// AddRoundKey（圆周率派生的固定轮常数已预合并）
 		s0 ^= uint32(keys[ki])
 		s1 ^= uint32(keys[ki] >> 32)
 		s2 ^= uint32(keys[ki+1])
@@ -391,9 +420,9 @@ func encryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys 
 
 // Encrypt 单块加密，按小端读写，无对齐要求（调用方传非对齐子切片也安全）
 // src/dst 不足 32 字节时后续按块读写会越过切片边界，入口先做长度校验
-func (c *BlockCipher) Encrypt(dst, src []byte) {
-	if len(src) < BlockSize || len(dst) < BlockSize {
-		panic(fmt.Sprintf("bastion: src and dst must be at least %d bytes", BlockSize))
+func (c *blockCipher) Encrypt(dst, src []byte) {
+	if len(src) < blockSize || len(dst) < blockSize {
+		panic(fmt.Sprintf("bastion: src and dst must be at least %d bytes", blockSize))
 	}
 	s0 := binary.LittleEndian.Uint32(src)
 	s1 := binary.LittleEndian.Uint32(src[4:])
@@ -433,7 +462,7 @@ func decryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys 
 
 	for r := rounds - 1; r >= 0; r-- {
 		ki = 4 + r*4
-		// AddRoundKey解除
+		// AddRoundKey解除（圆周率派生的固定轮常数已预合并）
 		s0 ^= uint32(keys[ki])
 		s1 ^= uint32(keys[ki] >> 32)
 		s2 ^= uint32(keys[ki+1])
@@ -447,57 +476,57 @@ func decryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys 
 		s0, s1, s2, s3, s4, s5, s6, s7 = s6, s7, s0, s4, s5, s1, s3, s2
 
 		// InverseColumnMix：奇偶轮交替InvG/InvH
-			if r&1 == 0 {
-					// InvG_Mix(0,2,4,6) + InvG_Mix(1,3,5,7)
-					s2 = rotl32(s2, GM_R4) ^ s4
-					s3 = rotl32(s3, GM_R4) ^ s5
-					s4 -= rotr32(s6, GM_R8)
-					s5 -= rotr32(s7, GM_R8)
+		if r&1 == 0 {
+			// InvG_Mix(0,2,4,6) + InvG_Mix(1,3,5,7)（旋转加法绑定逆运算）
+			s2 = rotl32(s2, gmR4) ^ s4
+			s3 = rotl32(s3, gmR4) ^ s5
+			s4 -= rotr32(s6, gmR8)
+			s5 -= rotr32(s7, gmR8)
 
-					s6 = rotl32(s6, GM_R3) ^ s0
-					s7 = rotl32(s7, GM_R3) ^ s1
-					s0 -= rotr32(s2, GM_R7)
-					s1 -= rotr32(s3, GM_R7)
+			s6 = rotl32(s6, gmR3) ^ s0
+			s7 = rotl32(s7, gmR3) ^ s1
+			s0 -= rotr32(s2, gmR7)
+			s1 -= rotr32(s3, gmR7)
 
-					// 折回XOR逆运算（XOR自逆）
-					s0 ^= rotr32(s4, GM_R9)
-					s1 ^= rotr32(s5, GM_R9)
+			// 折回XOR逆运算（XOR自逆）
+			s0 ^= rotr32(s4, gmR9)
+			s1 ^= rotr32(s5, gmR9)
 
-					s2 = rotl32(s2, GM_R2) ^ s4
-					s3 = rotl32(s3, GM_R2) ^ s5
-					s4 -= rotr32(s6, GM_R6)
-					s5 -= rotr32(s7, GM_R6)
+			s2 = rotl32(s2, gmR2) ^ s4
+			s3 = rotl32(s3, gmR2) ^ s5
+			s4 -= rotr32(s6, gmR6)
+			s5 -= rotr32(s7, gmR6)
 
-					s6 = rotl32(s6, GM_R1) ^ s0
-					s7 = rotl32(s7, GM_R1) ^ s1
-					s0 -= rotr32(s2, GM_R5)
-					s1 -= rotr32(s3, GM_R5)
-				} else {
-					// InvH_Mix(0,2,4,6) + InvH_Mix(1,3,5,7)
-					s2 = rotl32(s2, HM_R4) ^ s4
-					s3 = rotl32(s3, HM_R4) ^ s5
-					s4 -= rotr32(s6, HM_R8)
-					s5 -= rotr32(s7, HM_R8)
+			s6 = rotl32(s6, gmR1) ^ s0
+			s7 = rotl32(s7, gmR1) ^ s1
+			s0 -= rotr32(s2, gmR5)
+			s1 -= rotr32(s3, gmR5)
+		} else {
+			// InvH_Mix(0,2,4,6) + InvH_Mix(1,3,5,7)（旋转加法绑定逆运算）
+			s2 = rotl32(s2, hmR4) ^ s4
+			s3 = rotl32(s3, hmR4) ^ s5
+			s4 -= rotr32(s6, hmR8)
+			s5 -= rotr32(s7, hmR8)
 
-					s6 = rotl32(s6, HM_R3) ^ s0
-					s7 = rotl32(s7, HM_R3) ^ s1
-					s0 -= rotr32(s2, HM_R7)
-					s1 -= rotr32(s3, HM_R7)
+			s6 = rotl32(s6, hmR3) ^ s0
+			s7 = rotl32(s7, hmR3) ^ s1
+			s0 -= rotr32(s2, hmR7)
+			s1 -= rotr32(s3, hmR7)
 
-					// 折回XOR逆运算（XOR自逆）
-					s0 ^= rotr32(s4, HM_R9)
-					s1 ^= rotr32(s5, HM_R9)
+			// 折回XOR逆运算（XOR自逆）
+			s0 ^= rotr32(s4, hmR9)
+			s1 ^= rotr32(s5, hmR9)
 
-					s2 = rotl32(s2, HM_R2) ^ s4
-					s3 = rotl32(s3, HM_R2) ^ s5
-					s4 -= rotr32(s6, HM_R6)
-					s5 -= rotr32(s7, HM_R6)
+			s2 = rotl32(s2, hmR2) ^ s4
+			s3 = rotl32(s3, hmR2) ^ s5
+			s4 -= rotr32(s6, hmR6)
+			s5 -= rotr32(s7, hmR6)
 
-					s6 = rotl32(s6, HM_R1) ^ s0
-					s7 = rotl32(s7, HM_R1) ^ s1
-					s0 -= rotr32(s2, HM_R5)
-					s1 -= rotr32(s3, HM_R5)
-				}
+			s6 = rotl32(s6, hmR1) ^ s0
+			s7 = rotl32(s7, hmR1) ^ s1
+			s0 -= rotr32(s2, hmR5)
+			s1 -= rotr32(s3, hmR5)
+		}
 	}
 
 	// 输入白化解除
@@ -515,9 +544,9 @@ func decryptBlockInline(s0, s1, s2, s3, s4, s5, s6, s7 uint32, rounds int, keys 
 
 // Decrypt 单块解密，按小端读写，无对齐要求（调用方传非对齐子切片也安全）
 // src/dst 不足 32 字节时后续按块读写会越过切片边界，入口先做长度校验
-func (c *BlockCipher) Decrypt(dst, src []byte) {
-	if len(src) < BlockSize || len(dst) < BlockSize {
-		panic(fmt.Sprintf("bastion: src and dst must be at least %d bytes", BlockSize))
+func (c *blockCipher) Decrypt(dst, src []byte) {
+	if len(src) < blockSize || len(dst) < blockSize {
+		panic(fmt.Sprintf("bastion: src and dst must be at least %d bytes", blockSize))
 	}
 	s0 := binary.LittleEndian.Uint32(src)
 	s1 := binary.LittleEndian.Uint32(src[4:])
@@ -542,58 +571,30 @@ func (c *BlockCipher) Decrypt(dst, src []byte) {
 	binary.LittleEndian.PutUint32(dst[28:], s7)
 }
 
-// BlockEncrypt 单块加密
-func BlockEncrypt(plaintext, key []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion: 密钥长度必须为 32 字节")
-	}
-	if len(plaintext) != BlockSize {
-		return nil, fmt.Errorf("bastion: 明文长度必须为 %d 字节", BlockSize)
-	}
-	c, err := NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	ciphertext := make([]byte, BlockSize)
-	c.Encrypt(ciphertext, plaintext)
-	return ciphertext, nil
-}
-
-// BlockDecrypt 单块解密
-func BlockDecrypt(ciphertext, key []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion: 密钥长度必须为 32 字节")
-	}
-	if len(ciphertext) != BlockSize {
-		return nil, fmt.Errorf("bastion: 密文长度必须为 %d 字节", BlockSize)
-	}
-	c, err := NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	plaintext := make([]byte, BlockSize)
-	c.Decrypt(plaintext, ciphertext)
-	return plaintext, nil
-}
-
-func (c *BlockCipher) expandKey(key []byte) {
-	totalWords := (c.rounds + 2) * 8 // 144个uint32字（16轮）
-	// 直接在 roundKeys 上展开，把 uint64 数组 reinterpret 为 uint32 数组，依赖小端平台语义
-	w := (*[maxRoundKeys * 2]uint32)(unsafe.Pointer(&c.roundKeys[0]))
-
+func (c *blockCipher) expandKey(key []byte) {
 	// 2次uint64替代8次uint32加载（LittleEndian等价）
 	keyU64_0 := binary.LittleEndian.Uint64(key[0:8])
 	keyU64_1 := binary.LittleEndian.Uint64(key[8:16])
 	keyU64_2 := binary.LittleEndian.Uint64(key[16:24])
 	keyU64_3 := binary.LittleEndian.Uint64(key[24:32])
-	w[0] = uint32(keyU64_0)
-	w[1] = uint32(keyU64_0 >> 32)
-	w[2] = uint32(keyU64_1)
-	w[3] = uint32(keyU64_1 >> 32)
-	w[4] = uint32(keyU64_2)
-	w[5] = uint32(keyU64_2 >> 32)
-	w[6] = uint32(keyU64_3)
-	w[7] = uint32(keyU64_3 >> 32)
+	var m [8]uint32
+	m[0] = uint32(keyU64_0)
+	m[1] = uint32(keyU64_0 >> 32)
+	m[2] = uint32(keyU64_1)
+	m[3] = uint32(keyU64_1 >> 32)
+	m[4] = uint32(keyU64_2)
+	m[5] = uint32(keyU64_2 >> 32)
+	m[6] = uint32(keyU64_3)
+	m[7] = uint32(keyU64_3 >> 32)
+	expandKeyWords(&m, c.rounds, &c.roundKeys)
+}
+
+// expandKeyWords 从 8 个密钥字展开轮密钥，分组密码与哈希压缩共用
+func expandKeyWords(m *[8]uint32, rounds int, keys *[maxRoundKeys]uint64) {
+	totalWords := (rounds + 2) * 8 // 144个uint32字（16轮）
+	// 直接在 roundKeys 上展开，把 uint64 数组 reinterpret 为 uint32 数组，依赖小端平台语义
+	w := (*[maxRoundKeys * 2]uint32)(unsafe.Pointer(&keys[0]))
+	copy(w[:8], m[:])
 
 	for i := 8; i < totalWords; i++ {
 		temp := w[i-1]
@@ -605,13 +606,14 @@ func (c *BlockCipher) expandKey(key []byte) {
 			temp = rotl32(temp, 16)
 			temp += rotl32(temp, 7)
 		} else {
+			// 每步注入 xmx 非线性，增强扩散
 			temp = xmxFinalize(temp)
 		}
 		w[i] = w[i-8] ^ temp
 	}
 
-	// 轮常数预合并进轮密钥，运行时少一次异或
-	for r := 0; r < c.rounds; r++ {
+	// 预合并圆周率派生的固定轮常数到轮密钥（消去运行时查找和XOR开销）
+	for r := 0; r < rounds; r++ {
 		base := (r + 1) * 8 // 跳过输入白化 w[0..7]
 		sc := &roundConstants[r]
 		for k := 0; k < 8; k++ {
@@ -620,281 +622,667 @@ func (c *BlockCipher) expandKey(key []byte) {
 	}
 }
 
-
-
 // Zeroize 清零轮密钥，使用完立即调用防止内存残留
-func (c *BlockCipher) Zeroize() {
+func (c *blockCipher) Zeroize() {
 	// 轮密钥按字节交给平台安全清零（Windows 走 ntdll，其他平台走循环兜底）
 	zeroizeBytes(unsafe.Slice((*byte)(unsafe.Pointer(&c.roundKeys[0])), int(unsafe.Sizeof(c.roundKeys))))
 	c.rounds = 0
 }
 
-// ARX压缩函数
+// 哈希压缩函数
 
-// arxRounds ARX 压缩固定 16 轮，与分组密码轮数一致，AEAD/Hash 复用 G_Mix/H_Mix 组件，无 S 盒
-const arxRounds = defaultRounds
+// hashKeyWords 一份白化字的字数：8
+const hashKeyWords = 8
 
-// bastionARXRound 一轮 ARX 变换，偶数轮 G_Mix 奇数轮 H_Mix，与分组密码主循环一致
-func bastionARXRound(s0, s1, s2, s3, s4, s5, s6, s7 uint32, round int) (uint32, uint32, uint32, uint32, uint32, uint32, uint32, uint32) {
-	if round&1 == 0 {
-			// G_Mix(0,2,4,6) + G_Mix(1,3,5,7)
-			s0 += rotr32(s2, GM_R5)
-			s1 += rotr32(s3, GM_R5)
-			s6 ^= s0
-			s7 ^= s1
-			s6 = rotr32(s6, GM_R1)
-			s7 = rotr32(s7, GM_R1)
-
-			s4 += rotr32(s6, GM_R6)
-			s5 += rotr32(s7, GM_R6)
-			s2 ^= s4
-			s3 ^= s5
-			s2 = rotr32(s2, GM_R2)
-			s3 = rotr32(s3, GM_R2)
-
-			// 折回XOR：s4→s0短路反馈
-			s0 ^= rotr32(s4, GM_R9)
-			s1 ^= rotr32(s5, GM_R9)
-
-			s0 += rotr32(s2, GM_R7)
-			s1 += rotr32(s3, GM_R7)
-			s6 ^= s0
-			s7 ^= s1
-			s6 = rotr32(s6, GM_R3)
-			s7 = rotr32(s7, GM_R3)
-
-			s4 += rotr32(s6, GM_R8)
-			s5 += rotr32(s7, GM_R8)
-			s2 ^= s4
-			s3 ^= s5
-			s2 = rotr32(s2, GM_R4)
-			s3 = rotr32(s3, GM_R4)
-		} else {
-			// H_Mix(0,2,4,6) + H_Mix(1,3,5,7)
-			s0 += rotr32(s2, HM_R5)
-			s1 += rotr32(s3, HM_R5)
-			s6 ^= s0
-			s7 ^= s1
-			s6 = rotr32(s6, HM_R1)
-			s7 = rotr32(s7, HM_R1)
-
-			s4 += rotr32(s6, HM_R6)
-			s5 += rotr32(s7, HM_R6)
-			s2 ^= s4
-			s3 ^= s5
-			s2 = rotr32(s2, HM_R2)
-			s3 = rotr32(s3, HM_R2)
-
-			// 折回XOR：s4→s0短路反馈
-			s0 ^= rotr32(s4, HM_R9)
-			s1 ^= rotr32(s5, HM_R9)
-
-			s0 += rotr32(s2, HM_R7)
-			s1 += rotr32(s3, HM_R7)
-			s6 ^= s0
-			s7 ^= s1
-			s6 = rotr32(s6, HM_R3)
-			s7 = rotr32(s7, HM_R3)
-
-			s4 += rotr32(s6, HM_R8)
-			s5 += rotr32(s7, HM_R8)
-			s2 ^= s4
-			s3 ^= s5
-			s2 = rotr32(s2, HM_R4)
-			s3 = rotr32(s3, HM_R4)
+// hashKeyMap 轻量密钥映射：8 个消息字经 xmx 掺搅与 S 盒混淆映射成 8 个白化字
+// 成本远低于完整密钥扩展，S 盒步骤阻断消息字到白化字的高概率线性/差分通路
+func hashKeyMap(out *[8]uint32, m *[8]uint32) {
+	w := *m
+	for k := 0; k < 4; k++ {
+		temp := w[7]
+		for i := 7; i > 0; i-- {
+			temp = w[i-1] ^ xmxFinalize(temp)
+			w[i-1] ^= temp
 		}
+		w[7] ^= xmxFinalize(temp)
+		// 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+		w[3] = sboxWordApply32(w[3])
+		w[6] = sboxWordApply32(w[6])
+	}
+	*out = w
+}
 
-	// ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
-	s0, s1, s2, s3, s4, s5, s6, s7 = s2, s5, s7, s6, s3, s4, s0, s1
+// bastionARXCompress 对 64 字节 block 做一次压缩，更新 state；任一半消息差都从第 0 轮开始扩散
+func bastionARXCompress(state *[8]uint32, block []byte, last bool) {
+	// block 可能是用户数据的非对齐子切片，逐字小端加载无对齐要求
+	var mlo, mhi [8]uint32
+	loadBlockWordsLE(&mlo, block[:32])
+	loadBlockWordsLE(&mhi, block[32:64])
 
+	// 两半消息各自映射成 8 个白化字，分别作为前 8 轮与后 8 轮的密钥材料
+	var wlo, whi [8]uint32
+	hashKeyMap(&wlo, &mlo)
+	hashKeyMap(&whi, &mhi)
+	arxCompress64WithW(state, &wlo, &whi, last)
+}
+
+// arxCompress64WithW 两半白化字已算好时的压缩主体
+func arxCompress64WithW(state *[8]uint32, wlo *[8]uint32, whi *[8]uint32, last bool) {
+	// 保存旧状态用于前馈
+	o := *state
+	t := o
+	if last {
+		for i := 0; i < 8; i++ {
+			t[i] += finalConst[i]
+		}
+	}
+
+	// 输入白化：两半一起异或，后半消息差也进入第 0 轮
+	for i := 0; i < 8; i++ {
+		t[i] ^= wlo[i] ^ whi[i]
+	}
+
+	// 前 8 轮用前半密钥，后 8 轮用后半密钥；后半换 5r 注入序号
+	hashRounds8(&t, wlo, 0)
+	hashRounds8Stride5(&t, whi, 8)
+
+	// 前馈：加密结果与（旧链值 + 前馈常数）异或，置换输出为 0 不再产生不动点
+	for i := 0; i < 8; i++ {
+		state[i] = t[i] ^ (o[i] + hashFeedConst[i])
+	}
+}
+
+// hashRounds8 连做 8 轮 G/H Mix + ShiftRows + 白化字注入，base 是起始轮号（0 或 8，G/H 交替顺序相同）
+// 白化字序号 (3r+j) mod 8 写成常量下标，省掉逐轮的取模与下标运算
+func hashRounds8(t *[8]uint32, w *[8]uint32, base int) {
+	// 第 base+0 轮：注入序号 0,1,2,3,4,5,6,7
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[0] ^ roundConstants[base][0]
+	t[1] += w[1] ^ roundConstants[base][1]
+	t[2] += w[2] ^ roundConstants[base][2]
+	t[3] += w[3] ^ roundConstants[base][3]
+	t[4] += w[4] ^ roundConstants[base][4]
+	t[5] += w[5] ^ roundConstants[base][5]
+	t[6] += w[6] ^ roundConstants[base][6]
+	t[7] += w[7] ^ roundConstants[base][7]
+
+	// 第 base+1 轮：注入序号 3,4,5,6,7,0,1,2
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[3] ^ roundConstants[base+1][0]
+	t[1] += w[4] ^ roundConstants[base+1][1]
+	t[2] += w[5] ^ roundConstants[base+1][2]
+	t[3] += w[6] ^ roundConstants[base+1][3]
+	t[4] += w[7] ^ roundConstants[base+1][4]
+	t[5] += w[0] ^ roundConstants[base+1][5]
+	t[6] += w[1] ^ roundConstants[base+1][6]
+	t[7] += w[2] ^ roundConstants[base+1][7]
+
+	// 第 base+2 轮：注入序号 6,7,0,1,2,3,4,5
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[6] ^ roundConstants[base+2][0]
+	t[1] += w[7] ^ roundConstants[base+2][1]
+	t[2] += w[0] ^ roundConstants[base+2][2]
+	t[3] += w[1] ^ roundConstants[base+2][3]
+	t[4] += w[2] ^ roundConstants[base+2][4]
+	t[5] += w[3] ^ roundConstants[base+2][5]
+	t[6] += w[4] ^ roundConstants[base+2][6]
+	t[7] += w[5] ^ roundConstants[base+2][7]
+
+	// 第 base+3 轮：注入序号 1,2,3,4,5,6,7,0
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[1] ^ roundConstants[base+3][0]
+	t[1] += w[2] ^ roundConstants[base+3][1]
+	t[2] += w[3] ^ roundConstants[base+3][2]
+	t[3] += w[4] ^ roundConstants[base+3][3]
+	t[4] += w[5] ^ roundConstants[base+3][4]
+	t[5] += w[6] ^ roundConstants[base+3][5]
+	t[6] += w[7] ^ roundConstants[base+3][6]
+	t[7] += w[0] ^ roundConstants[base+3][7]
+
+	// 第 base+4 轮：注入序号 4,5,6,7,0,1,2,3
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[4] ^ roundConstants[base+4][0]
+	t[1] += w[5] ^ roundConstants[base+4][1]
+	t[2] += w[6] ^ roundConstants[base+4][2]
+	t[3] += w[7] ^ roundConstants[base+4][3]
+	t[4] += w[0] ^ roundConstants[base+4][4]
+	t[5] += w[1] ^ roundConstants[base+4][5]
+	t[6] += w[2] ^ roundConstants[base+4][6]
+	t[7] += w[3] ^ roundConstants[base+4][7]
+
+	// 第 base+5 轮：注入序号 7,0,1,2,3,4,5,6
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[7] ^ roundConstants[base+5][0]
+	t[1] += w[0] ^ roundConstants[base+5][1]
+	t[2] += w[1] ^ roundConstants[base+5][2]
+	t[3] += w[2] ^ roundConstants[base+5][3]
+	t[4] += w[3] ^ roundConstants[base+5][4]
+	t[5] += w[4] ^ roundConstants[base+5][5]
+	t[6] += w[5] ^ roundConstants[base+5][6]
+	t[7] += w[6] ^ roundConstants[base+5][7]
+
+	// 第 base+6 轮：注入序号 2,3,4,5,6,7,0,1
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[2] ^ roundConstants[base+6][0]
+	t[1] += w[3] ^ roundConstants[base+6][1]
+	t[2] += w[4] ^ roundConstants[base+6][2]
+	t[3] += w[5] ^ roundConstants[base+6][3]
+	t[4] += w[6] ^ roundConstants[base+6][4]
+	t[5] += w[7] ^ roundConstants[base+6][5]
+	t[6] += w[0] ^ roundConstants[base+6][6]
+	t[7] += w[1] ^ roundConstants[base+6][7]
+
+	// 第 base+7 轮：注入序号 5,6,7,0,1,2,3,4
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[5] ^ roundConstants[base+7][0]
+	t[1] += w[6] ^ roundConstants[base+7][1]
+	t[2] += w[7] ^ roundConstants[base+7][2]
+	t[3] += w[0] ^ roundConstants[base+7][3]
+	t[4] += w[1] ^ roundConstants[base+7][4]
+	t[5] += w[2] ^ roundConstants[base+7][5]
+	t[6] += w[3] ^ roundConstants[base+7][6]
+	t[7] += w[4] ^ roundConstants[base+7][7]
+}
+
+// hashRounds8Stride5 连做 8 轮，注入序号换成 (5r+j) mod 8。
+// 后半 8 轮用不同的密钥字与不同的位置序列，打断 8+8 的骨架复用
+func hashRounds8Stride5(t *[8]uint32, w *[8]uint32, base int) {
+	// 第 base+0 轮：注入序号 0,1,2,3,4,5,6,7
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[0] ^ roundConstants[base][0]
+	t[1] += w[1] ^ roundConstants[base][1]
+	t[2] += w[2] ^ roundConstants[base][2]
+	t[3] += w[3] ^ roundConstants[base][3]
+	t[4] += w[4] ^ roundConstants[base][4]
+	t[5] += w[5] ^ roundConstants[base][5]
+	t[6] += w[6] ^ roundConstants[base][6]
+	t[7] += w[7] ^ roundConstants[base][7]
+
+	// 第 base+1 轮：注入序号 5,6,7,0,1,2,3,4
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[5] ^ roundConstants[base+1][0]
+	t[1] += w[6] ^ roundConstants[base+1][1]
+	t[2] += w[7] ^ roundConstants[base+1][2]
+	t[3] += w[0] ^ roundConstants[base+1][3]
+	t[4] += w[1] ^ roundConstants[base+1][4]
+	t[5] += w[2] ^ roundConstants[base+1][5]
+	t[6] += w[3] ^ roundConstants[base+1][6]
+	t[7] += w[4] ^ roundConstants[base+1][7]
+
+	// 第 base+2 轮：注入序号 2,3,4,5,6,7,0,1
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[2] ^ roundConstants[base+2][0]
+	t[1] += w[3] ^ roundConstants[base+2][1]
+	t[2] += w[4] ^ roundConstants[base+2][2]
+	t[3] += w[5] ^ roundConstants[base+2][3]
+	t[4] += w[6] ^ roundConstants[base+2][4]
+	t[5] += w[7] ^ roundConstants[base+2][5]
+	t[6] += w[0] ^ roundConstants[base+2][6]
+	t[7] += w[1] ^ roundConstants[base+2][7]
+
+	// 第 base+3 轮：注入序号 7,0,1,2,3,4,5,6
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[7] ^ roundConstants[base+3][0]
+	t[1] += w[0] ^ roundConstants[base+3][1]
+	t[2] += w[1] ^ roundConstants[base+3][2]
+	t[3] += w[2] ^ roundConstants[base+3][3]
+	t[4] += w[3] ^ roundConstants[base+3][4]
+	t[5] += w[4] ^ roundConstants[base+3][5]
+	t[6] += w[5] ^ roundConstants[base+3][6]
+	t[7] += w[6] ^ roundConstants[base+3][7]
+
+	// 第 base+4 轮：注入序号 4,5,6,7,0,1,2,3
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[4] ^ roundConstants[base+4][0]
+	t[1] += w[5] ^ roundConstants[base+4][1]
+	t[2] += w[6] ^ roundConstants[base+4][2]
+	t[3] += w[7] ^ roundConstants[base+4][3]
+	t[4] += w[0] ^ roundConstants[base+4][4]
+	t[5] += w[1] ^ roundConstants[base+4][5]
+	t[6] += w[2] ^ roundConstants[base+4][6]
+	t[7] += w[3] ^ roundConstants[base+4][7]
+
+	// 第 base+5 轮：注入序号 1,2,3,4,5,6,7,0
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[1] ^ roundConstants[base+5][0]
+	t[1] += w[2] ^ roundConstants[base+5][1]
+	t[2] += w[3] ^ roundConstants[base+5][2]
+	t[3] += w[4] ^ roundConstants[base+5][3]
+	t[4] += w[5] ^ roundConstants[base+5][4]
+	t[5] += w[6] ^ roundConstants[base+5][5]
+	t[6] += w[7] ^ roundConstants[base+5][6]
+	t[7] += w[0] ^ roundConstants[base+5][7]
+
+	// 第 base+6 轮：注入序号 6,7,0,1,2,3,4,5
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], true)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[6] ^ roundConstants[base+6][0]
+	t[1] += w[7] ^ roundConstants[base+6][1]
+	t[2] += w[0] ^ roundConstants[base+6][2]
+	t[3] += w[1] ^ roundConstants[base+6][3]
+	t[4] += w[2] ^ roundConstants[base+6][4]
+	t[5] += w[3] ^ roundConstants[base+6][5]
+	t[6] += w[4] ^ roundConstants[base+6][6]
+	t[7] += w[5] ^ roundConstants[base+6][7]
+
+	// 第 base+7 轮：注入序号 3,4,5,6,7,0,1,2
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = mixRound(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], false)
+	t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] = t[2], t[5], t[7], t[6], t[3], t[4], t[0], t[1]
+	t[0] += w[3] ^ roundConstants[base+7][0]
+	t[1] += w[4] ^ roundConstants[base+7][1]
+	t[2] += w[5] ^ roundConstants[base+7][2]
+	t[3] += w[6] ^ roundConstants[base+7][3]
+	t[4] += w[7] ^ roundConstants[base+7][4]
+	t[5] += w[0] ^ roundConstants[base+7][5]
+	t[6] += w[1] ^ roundConstants[base+7][6]
+	t[7] += w[2] ^ roundConstants[base+7][7]
+}
+
+// mixRound 一轮 G/H Mix（isG=true 走 G_Mix，false 走 H_Mix）
+func mixRound(s0, s1, s2, s3, s4, s5, s6, s7 uint32, isG bool) (uint32, uint32, uint32, uint32, uint32, uint32, uint32, uint32) {
+	if isG {
+		s0 += rotr32(s2, gmR5)
+		s1 += rotr32(s3, gmR5)
+		s6 ^= s0
+		s7 ^= s1
+		s6 = rotr32(s6, gmR1)
+		s7 = rotr32(s7, gmR1)
+		s4 += rotr32(s6, gmR6)
+		s5 += rotr32(s7, gmR6)
+		s2 ^= s4
+		s3 ^= s5
+		s2 = rotr32(s2, gmR2)
+		s3 = rotr32(s3, gmR2)
+		s0 ^= rotr32(s4, gmR9)
+		s1 ^= rotr32(s5, gmR9)
+		s0 += rotr32(s2, gmR7)
+		s1 += rotr32(s3, gmR7)
+		s6 ^= s0
+		s7 ^= s1
+		s6 = rotr32(s6, gmR3)
+		s7 = rotr32(s7, gmR3)
+		s4 += rotr32(s6, gmR8)
+		s5 += rotr32(s7, gmR8)
+		s2 ^= s4
+		s3 ^= s5
+		s2 = rotr32(s2, gmR4)
+		s3 = rotr32(s3, gmR4)
+	} else {
+		s0 += rotr32(s2, hmR5)
+		s1 += rotr32(s3, hmR5)
+		s6 ^= s0
+		s7 ^= s1
+		s6 = rotr32(s6, hmR1)
+		s7 = rotr32(s7, hmR1)
+		s4 += rotr32(s6, hmR6)
+		s5 += rotr32(s7, hmR6)
+		s2 ^= s4
+		s3 ^= s5
+		s2 = rotr32(s2, hmR2)
+		s3 = rotr32(s3, hmR2)
+		s0 ^= rotr32(s4, hmR9)
+		s1 ^= rotr32(s5, hmR9)
+		s0 += rotr32(s2, hmR7)
+		s1 += rotr32(s3, hmR7)
+		s6 ^= s0
+		s7 ^= s1
+		s6 = rotr32(s6, hmR3)
+		s7 = rotr32(s7, hmR3)
+		s4 += rotr32(s6, hmR8)
+		s5 += rotr32(s7, hmR8)
+		s2 ^= s4
+		s3 ^= s5
+		s2 = rotr32(s2, hmR4)
+		s3 = rotr32(s3, hmR4)
+	}
 	return s0, s1, s2, s3, s4, s5, s6, s7
 }
 
-// bastionARXCompress 对 32 字节 block 做 16 轮 ARX 压缩，更新 state。
-// 流程：消息模加注入 → 16 轮 ARX → Davies-Meyer 前馈
-func bastionARXCompress(state *[8]uint32, block []byte, last bool) {
-	// block 可能是用户数据的非对齐子切片，逐字小端加载无对齐要求
-	var m [blockWords]uint32
-	loadBlockWordsLE(&m, block)
-
-	// 保存旧状态用于前馈
-	o0, o1, o2, o3, o4, o5, o6, o7 := state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
-
-	// 末块封口常数：只加在吸收阶段，不参与末尾前馈
-	seal := [8]uint32{}
-	if last {
-		seal = finalConst
+// hashKeyMap4x 4 条链的消息块各自做轻量密钥映射，转置成 [字][链] 布局；off 是各链内半块起始偏移
+// 4 条链交错执行，让 CPU 乱序调度 4 路串行乘法依赖链
+func hashKeyMap4x(blocks *[4][64]byte, off int, wT *[8][4]uint32) {
+	var w [4][8]uint32
+	for lane := 0; lane < 4; lane++ {
+		loadBlockWordsLE(&w[lane], blocks[lane][off:off+32])
 	}
 
-	// 模加注入消息（末块含封口常数）
-	s0 := o0 + m[0] + seal[0]
-	s1 := o1 + m[1] + seal[1]
-	s2 := o2 + m[2] + seal[2]
-	s3 := o3 + m[3] + seal[3]
-	s4 := o4 + m[4] + seal[4]
-	s5 := o5 + m[5] + seal[5]
-	s6 := o6 + m[6] + seal[6]
-	s7 := o7 + m[7] + seal[7]
+	// 4 条链各 8 个字拆成标量，循环展开后寄存器直接持有
+	a0, a1, a2, a3, a4, a5, a6, a7 := w[0][0], w[0][1], w[0][2], w[0][3], w[0][4], w[0][5], w[0][6], w[0][7]
+	b0, b1, b2, b3, b4, b5, b6, b7 := w[1][0], w[1][1], w[1][2], w[1][3], w[1][4], w[1][5], w[1][6], w[1][7]
+	c0, c1, c2, c3, c4, c5, c6, c7 := w[2][0], w[2][1], w[2][2], w[2][3], w[2][4], w[2][5], w[2][6], w[2][7]
+	d0, d1, d2, d3, d4, d5, d6, d7 := w[3][0], w[3][1], w[3][2], w[3][3], w[3][4], w[3][5], w[3][6], w[3][7]
 
-	// 16 轮 ARX（偶数轮 G_Mix，奇数轮 H_Mix），每轮异或圆周率派生的轮常数做域分离
-	for r := 0; r < arxRounds; r++ {
-		s0, s1, s2, s3, s4, s5, s6, s7 = bastionARXRound(s0, s1, s2, s3, s4, s5, s6, s7, r)
-		sc := &roundConstants[r]
-		s0 ^= sc[0]
-		s1 ^= sc[1]
-		s2 ^= sc[2]
-		s3 ^= sc[3]
-		s4 ^= sc[4]
-		s5 ^= sc[5]
-		s6 ^= sc[6]
-		s7 ^= sc[7]
+	for k := 0; k < 4; k++ {
+		ta, tb, tc, td := a7, b7, c7, d7
+		ta = a6 ^ xmxFinalize(ta)
+		tb = b6 ^ xmxFinalize(tb)
+		tc = c6 ^ xmxFinalize(tc)
+		td = d6 ^ xmxFinalize(td)
+		a6 ^= ta
+		b6 ^= tb
+		c6 ^= tc
+		d6 ^= td
+		ta = a5 ^ xmxFinalize(ta)
+		tb = b5 ^ xmxFinalize(tb)
+		tc = c5 ^ xmxFinalize(tc)
+		td = d5 ^ xmxFinalize(td)
+		a5 ^= ta
+		b5 ^= tb
+		c5 ^= tc
+		d5 ^= td
+		ta = a4 ^ xmxFinalize(ta)
+		tb = b4 ^ xmxFinalize(tb)
+		tc = c4 ^ xmxFinalize(tc)
+		td = d4 ^ xmxFinalize(td)
+		a4 ^= ta
+		b4 ^= tb
+		c4 ^= tc
+		d4 ^= td
+		ta = a3 ^ xmxFinalize(ta)
+		tb = b3 ^ xmxFinalize(tb)
+		tc = c3 ^ xmxFinalize(tc)
+		td = d3 ^ xmxFinalize(td)
+		a3 ^= ta
+		b3 ^= tb
+		c3 ^= tc
+		d3 ^= td
+		ta = a2 ^ xmxFinalize(ta)
+		tb = b2 ^ xmxFinalize(tb)
+		tc = c2 ^ xmxFinalize(tc)
+		td = d2 ^ xmxFinalize(td)
+		a2 ^= ta
+		b2 ^= tb
+		c2 ^= tc
+		d2 ^= td
+		ta = a1 ^ xmxFinalize(ta)
+		tb = b1 ^ xmxFinalize(tb)
+		tc = c1 ^ xmxFinalize(tc)
+		td = d1 ^ xmxFinalize(td)
+		a1 ^= ta
+		b1 ^= tb
+		c1 ^= tc
+		d1 ^= td
+		ta = a0 ^ xmxFinalize(ta)
+		tb = b0 ^ xmxFinalize(tb)
+		tc = c0 ^ xmxFinalize(tc)
+		td = d0 ^ xmxFinalize(td)
+		a0 ^= ta
+		b0 ^= tb
+		c0 ^= tc
+		d0 ^= td
+		a7 ^= xmxFinalize(ta)
+		b7 ^= xmxFinalize(tb)
+		c7 ^= xmxFinalize(tc)
+		d7 ^= xmxFinalize(td)
+		// 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+		a3 = sboxWordApply32(a3)
+		a6 = sboxWordApply32(a6)
+		b3 = sboxWordApply32(b3)
+		b6 = sboxWordApply32(b6)
+		c3 = sboxWordApply32(c3)
+		c6 = sboxWordApply32(c6)
+		d3 = sboxWordApply32(d3)
+		d6 = sboxWordApply32(d6)
 	}
 
-	// Davies-Meyer 前馈
-	state[0] = (s0 ^ o0) + m[0]
-	state[1] = (s1 ^ o1) + m[1]
-	state[2] = (s2 ^ o2) + m[2]
-	state[3] = (s3 ^ o3) + m[3]
-	state[4] = (s4 ^ o4) + m[4]
-	state[5] = (s5 ^ o5) + m[5]
-	state[6] = (s6 ^ o6) + m[6]
-	state[7] = (s7 ^ o7) + m[7]
+	wT[0][0], wT[0][1], wT[0][2], wT[0][3] = a0, b0, c0, d0
+	wT[1][0], wT[1][1], wT[1][2], wT[1][3] = a1, b1, c1, d1
+	wT[2][0], wT[2][1], wT[2][2], wT[2][3] = a2, b2, c2, d2
+	wT[3][0], wT[3][1], wT[3][2], wT[3][3] = a3, b3, c3, d3
+	wT[4][0], wT[4][1], wT[4][2], wT[4][3] = a4, b4, c4, d4
+	wT[5][0], wT[5][1], wT[5][2], wT[5][3] = a5, b5, c5, d5
+	wT[6][0], wT[6][1], wT[6][2], wT[6][3] = a6, b6, c6, d6
+	wT[7][0], wT[7][1], wT[7][2], wT[7][3] = a7, b7, c7, d7
+}
+
+// hashKeyMap8x 8 条链的消息块各自做轻量密钥映射，转置成 [字][链] 布局；data 覆盖连续 8 个 chunk
+// 8 条链交错后编译器可充分调度串行乘法依赖链
+func hashKeyMap8x(data []byte, blockOff int, wT *[hashKeyWords][8]uint32) {
+	var lw [hashKeyWords][8]uint32
+	for lane := 0; lane < 8; lane++ {
+		base := lane*hashChunkSize + blockOff
+		for i := 0; i < 8; i++ {
+			lw[lane][i] = binary.LittleEndian.Uint32(data[base+4*i:])
+		}
+	}
+
+	var t [8]uint32
+	for round := 0; round < 4; round++ {
+		for lane := 0; lane < 8; lane++ {
+			t[lane] = lw[lane][7]
+		}
+		for i := 7; i >= 1; i-- {
+			for lane := 0; lane < 8; lane++ {
+				t[lane] = lw[lane][i-1] ^ xmxFinalize(t[lane])
+				lw[lane][i-1] ^= t[lane]
+			}
+		}
+		for lane := 0; lane < 8; lane++ {
+			lw[lane][7] ^= xmxFinalize(t[lane])
+			// 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+			lw[lane][3] = sboxWordApply32(lw[lane][3])
+			lw[lane][6] = sboxWordApply32(lw[lane][6])
+		}
+	}
+
+	for j := 0; j < 8; j++ {
+		for lane := 0; lane < 8; lane++ {
+			wT[j][lane] = lw[lane][j]
+		}
+	}
+}
+
+// hashKeyMap8xDisp 8 链白化字映射：8 条链各自独立跑标量乘法链，
+// CPU 乱序执行可同时调度 8 路，比单条 AVX2 向量依赖链快
+func hashKeyMap8xDisp(data []byte, blockOff int, wT *[hashKeyWords][8]uint32) {
+	hashKeyMap8x(data, blockOff, wT)
+}
+
+// hashCompress4x 4 条独立链压缩，状态按 [字][链] 布局；有 SIMD 时走汇编。
+// 每条链一个 64 字节块，前半块进前 8 轮、后半块进后 8 轮
+func hashCompress4x(states *[8][4]uint32, blocks *[4][64]byte, last bool) {
+	var wLo, wHi [hashKeyWords][4]uint32
+	hashKeyMap4x(blocks, 0, &wLo)
+	hashKeyMap4x(blocks, 32, &wHi)
+	hashCompress4xPre(states, &wLo, &wHi, last)
+}
+
+// hashCompress4xPre 两半白化字已算好时的 4 链压缩
+func hashCompress4xPre(states *[8][4]uint32, wLo *[hashKeyWords][4]uint32, wHi *[hashKeyWords][4]uint32, last bool) {
+	if hashCompress4xPreSIMD(states, wLo, wHi, last) {
+		return
+	}
+	var st [8]uint32
+	var wl, wh [8]uint32
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			st[i] = states[i][lane]
+			wl[i] = wLo[i][lane]
+			wh[i] = wHi[i][lane]
+		}
+		arxCompress64WithW(&st, &wl, &wh, last)
+		for i := 0; i < 8; i++ {
+			states[i][lane] = st[i]
+		}
+	}
+}
+
+// hmacCtx 4 条链 HMAC 上下文：密钥相关的映射（ipad/opad 两半白化字）与根域分离 IV 只算一次，
+// 迭代热点每次只做 6 次链压缩，供 PBKDF2 等同密钥高频调用
+type hmacCtx struct {
+	ipadKeyLo [8]uint32
+	ipadKeyHi [8]uint32
+	opadKeyLo [8]uint32
+	opadKeyHi [8]uint32
+	zeroKey   [8]uint32
+	chunkBase [8]uint32
+	rootBase  [8]uint32
+}
+
+// hashKeyBroadcast4x 把 8 字密钥广播到 4 条链，得到 [字][链] 布局
+func hashKeyBroadcast4x(dst *[8][4]uint32, src *[8]uint32) {
+	for i := 0; i < 8; i++ {
+		v := src[i]
+		dst[i] = [4]uint32{v, v, v, v}
+	}
+}
+
+func newHmacCtx(key []byte) *hmacCtx {
+	var k [hmacBlockSize]byte
+	if len(key) > hmacBlockSize {
+		h := sumDigest(key)
+		copy(k[:], h[:])
+	} else {
+		copy(k[:], key)
+	}
+	var ipad, opad, zero [hmacBlockSize]byte
+	for i := 0; i < hmacBlockSize; i++ {
+		ipad[i] = k[i] ^ 0x36
+		opad[i] = k[i] ^ 0x5C
+	}
+
+	// inner/outer 消息 = 64 字节密钥块 + 32 字节消息 + 32 字节零，共 96 字节
+	// 索引 0、长度 96 异或进 chunk IV
+	chunkBase := hashIVChunk
+	chunkBase[2] ^= 2 * hmacBlockSize - 32
+
+	c := &hmacCtx{chunkBase: chunkBase}
+	var iLo, iHi, oLo, oHi, zw [8]uint32
+	loadBlockWordsLE(&iLo, ipad[:32])
+	loadBlockWordsLE(&iHi, ipad[32:])
+	loadBlockWordsLE(&oLo, opad[:32])
+	loadBlockWordsLE(&oHi, opad[32:])
+	loadBlockWordsLE(&zw, zero[:])
+	hashKeyMap(&c.ipadKeyLo, &iLo)
+	hashKeyMap(&c.ipadKeyHi, &iHi)
+	hashKeyMap(&c.opadKeyLo, &oLo)
+	hashKeyMap(&c.opadKeyHi, &oHi)
+	hashKeyMap(&c.zeroKey, &zw)
+
+	// 根：chunk 总数 1、总字节数 96 异或进 root IV（与 treeRoot 一致：个数进 st[0]、字节数进 st[2]）
+	c.rootBase = hashIVRoot
+	c.rootBase[0] ^= 1
+	c.rootBase[2] ^= 2*hmacBlockSize - 32
+
+	zeroizeBytes(k[:])
+	zeroizeBytes(ipad[:])
+	zeroizeBytes(opad[:])
+	return c
+}
+
+// compute 4 条链各算一个 32 字节消息的 HMAC
+func (c *hmacCtx) compute(msgs *[4][32]byte) [4][32]byte {
+	// inner chunk 第 1 块：整块 ipad
+	var wLo, wHi [8][4]uint32
+	hashKeyBroadcast4x(&wLo, &c.ipadKeyLo)
+	hashKeyBroadcast4x(&wHi, &c.ipadKeyHi)
+
+	var states [8][4]uint32
+	for i := 0; i < 8; i++ {
+		states[i] = [4]uint32{c.chunkBase[i], c.chunkBase[i], c.chunkBase[i], c.chunkBase[i]}
+	}
+	hashCompress4xPre(&states, &wLo, &wHi, false)
+
+	// inner chunk 第 2 块：消息在前半块，后半块补零，末块
+	var blocks [4][64]byte
+	for lane := 0; lane < 4; lane++ {
+		copy(blocks[lane][:32], msgs[lane][:])
+	}
+	hashKeyMap4x(&blocks, 0, &wLo)
+	hashKeyBroadcast4x(&wHi, &c.zeroKey)
+	hashCompress4xPre(&states, &wLo, &wHi, true)
+
+	var innerCv [4][32]byte
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			binary.LittleEndian.PutUint32(innerCv[lane][i*4:], states[i][lane])
+		}
+	}
+
+	// inner 根：前半块链值，后半块零
+	var rootT [8][4]uint32
+	for i := 0; i < 8; i++ {
+		rootT[i] = [4]uint32{c.rootBase[i], c.rootBase[i], c.rootBase[i], c.rootBase[i]}
+	}
+	var rootBlocks [4][64]byte
+	for lane := 0; lane < 4; lane++ {
+		copy(rootBlocks[lane][:32], innerCv[lane][:])
+	}
+	hashKeyMap4x(&rootBlocks, 0, &wLo)
+	hashKeyBroadcast4x(&wHi, &c.zeroKey)
+	hashCompress4xPre(&rootT, &wLo, &wHi, true)
+
+	var innerHash [4][32]byte
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			binary.LittleEndian.PutUint32(innerHash[lane][i*4:], rootT[i][lane])
+		}
+	}
+
+	// outer chunk 第 1 块：整块 opad
+	hashKeyBroadcast4x(&wLo, &c.opadKeyLo)
+	hashKeyBroadcast4x(&wHi, &c.opadKeyHi)
+	for i := 0; i < 8; i++ {
+		states[i] = [4]uint32{c.chunkBase[i], c.chunkBase[i], c.chunkBase[i], c.chunkBase[i]}
+	}
+	hashCompress4xPre(&states, &wLo, &wHi, false)
+
+	// outer chunk 第 2 块：inner 摘要在前半块，后半块补零，末块
+	for lane := 0; lane < 4; lane++ {
+		copy(blocks[lane][:32], innerHash[lane][:])
+	}
+	hashKeyMap4x(&blocks, 0, &wLo)
+	hashKeyBroadcast4x(&wHi, &c.zeroKey)
+	hashCompress4xPre(&states, &wLo, &wHi, true)
+
+	var outerCv [4][32]byte
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			binary.LittleEndian.PutUint32(outerCv[lane][i*4:], states[i][lane])
+		}
+	}
+
+	// outer 根
+	for i := 0; i < 8; i++ {
+		rootT[i] = [4]uint32{c.rootBase[i], c.rootBase[i], c.rootBase[i], c.rootBase[i]}
+	}
+	for lane := 0; lane < 4; lane++ {
+		copy(rootBlocks[lane][:32], outerCv[lane][:])
+	}
+	hashKeyMap4x(&rootBlocks, 0, &wLo)
+	hashKeyBroadcast4x(&wHi, &c.zeroKey)
+	hashCompress4xPre(&rootT, &wLo, &wHi, true)
+
+	var out [4][32]byte
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			binary.LittleEndian.PutUint32(out[lane][i*4:], rootT[i][lane])
+		}
+	}
+	return out
 }
 
 // CTR模式
 
-// CTRStream CTR 流加密
-type CTRStream struct {
-	block     *BlockCipher
-	counter   [32]byte
-	keystream [32]byte
-	pos       int
-}
-
-// NewCTR 创建CTR流，nonce 24字节，计数器从0开始递增
-func NewCTR(block *BlockCipher, nonce []byte) *CTRStream {
-	if len(nonce) != NonceSize {
-		panic(fmt.Sprintf("bastion CTR: nonce must be %d bytes", NonceSize))
-	}
-	var counter [BlockSize]byte
-	copy(counter[:ctrCounterSize], nonce)
-	return newCTRFromCounter(block, counter[:])
-}
-
-// newCTRFromCounter 用完整32字节counter块创建CTR流（内部用）
-// counter 前24字节为 nonce，后8字节为计数器初值
-func newCTRFromCounter(block *BlockCipher, counter []byte) *CTRStream {
-	s := &CTRStream{
-		block: block,
-		pos:   BlockSize,
-	}
-	copy(s.counter[:], counter)
-	return s
-}
-
-func (s *CTRStream) XORKeyStream(dst, src []byte) {
-	for len(src) > 0 {
-		if s.pos >= BlockSize {
-			s.block.Encrypt(s.keystream[:], s.counter[:])
-			s.pos = 0
-			// 计数器 64 位小端一次性递增，避免字节循环进位的分支开销
-			ctr := binary.LittleEndian.Uint64(s.counter[ctrCounterSize:]) + 1
-			binary.LittleEndian.PutUint64(s.counter[ctrCounterSize:], ctr)
-		}
-		n := BlockSize - s.pos
-		if n > len(src) {
-			n = len(src)
-		}
-		// uint64批量异或加速
-		xorWords(dst[:n], src[:n], s.keystream[s.pos:s.pos+n])
-		s.pos += n
-		src = src[n:]
-		dst = dst[n:]
-	}
-}
-
-// CTREncrypt 使用Bastion-CTR模式加密，nonce 24字节
-func CTREncrypt(key, nonce, plaintext []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion CTR: key must be 32 bytes")
-	}
-	if len(nonce) != NonceSize {
-		return nil, fmt.Errorf("bastion CTR: nonce must be %d bytes", NonceSize)
-	}
-
-	// 内部构造32字节counter块：前24字节nonce + 后8字节计数器初值0
-	counter := make([]byte, BlockSize)
-	copy(counter[:ctrCounterSize], nonce)
-	return ctrEncryptWithIV(key, counter, plaintext)
-}
-
-// CTRDecrypt 使用Bastion-CTR模式解密（CTR加解密相同）
-func CTRDecrypt(key, nonce, ciphertext []byte) ([]byte, error) {
-	return CTREncrypt(key, nonce, ciphertext)
-}
-
-// CTRCryptBytes CTREncrypt/CTRDecrypt 的别名，语义上便于表达"加解密"
-func CTRCryptBytes(key, nonce, data []byte) ([]byte, error) {
-	return CTREncrypt(key, nonce, data)
-}
-
-func ctrEncryptWithIV(key, iv, plaintext []byte) ([]byte, error) {
-	block, err := NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("bastion CTR: %w", err)
-	}
-	defer block.Zeroize()
-
-	ct := make([]byte, len(plaintext))
-	n := len(plaintext)
-	if n == 0 {
-		return ct, nil
-	}
-	blocks := n / BlockSize
-	fullBytes := blocks * BlockSize
-	// 完整块部分：大数据量走多核并行，小数据量走 4 块批量模式
-	if fullBytes >= parallelThreshold {
-		ctrCryptParallel(block, ct[:fullBytes], plaintext[:fullBytes], iv)
-	} else if fullBytes > 0 {
-		encryptBlocksBatch4(block, ct[:fullBytes], plaintext[:fullBytes], iv)
-	}
-	// 尾部不足一块：用流式 XORKeyStream 处理（计数器需推进到第 blocks 块）
-	if fullBytes < n {
-		var tailCtr [BlockSize]byte
-		copy(tailCtr[:], iv)
-		baseCtr := binary.LittleEndian.Uint64(iv[ctrCounterSize:]) + uint64(blocks)
-		binary.LittleEndian.PutUint64(tailCtr[ctrCounterSize:], baseCtr)
-		stream := newCTRFromCounter(block, tailCtr[:])
-		stream.XORKeyStream(ct[fullBytes:], plaintext[fullBytes:])
-	}
-	return ct, nil
-}
-
-// ctrEncryptWithBlock 用已有 BlockCipher 做批量 CTR 加密，复用轮密钥
-func ctrEncryptWithBlock(c *BlockCipher, nonce, dst, src []byte) {
-	n := len(src)
-	if n == 0 {
-		return
-	}
-	var ctr [BlockSize]byte
+// ctrEncryptWithBlock 用已有 blockCipher 做批量 CTR 加密，复用轮密钥
+func ctrEncryptWithBlock(c *blockCipher, nonce, dst, src []byte) {
+	var ctr [blockSize]byte
 	copy(ctr[:ctrCounterSize], nonce)
-	// 后 8 字节默认为 0（Go 初始化），即起始计数器为 0
-
-	blocks := n / BlockSize
-	fullBytes := blocks * BlockSize
-	if fullBytes >= parallelThreshold {
-		ctrCryptParallel(c, dst[:fullBytes], src[:fullBytes], ctr[:])
-	} else if fullBytes > 0 {
-		encryptBlocksBatch4(c, dst[:fullBytes], src[:fullBytes], ctr[:])
-	}
-	if fullBytes < n {
-		var tailCtr [BlockSize]byte
-		copy(tailCtr[:], ctr[:])
-		baseCtr := binary.LittleEndian.Uint64(ctr[ctrCounterSize:]) + uint64(blocks)
-		binary.LittleEndian.PutUint64(tailCtr[ctrCounterSize:], baseCtr)
-		stream := newCTRFromCounter(c, tailCtr[:])
-		stream.XORKeyStream(dst[fullBytes:], src[fullBytes:])
-	}
+	ctrCryptAt(c, &ctr, 0, src, dst)
 }
 
 // getOptimalWorkerCount 根据数据量算合适的并行数，每 worker 至少 1024 块，上限 8 个
@@ -903,12 +1291,13 @@ func getOptimalWorkerCount(dataSize int) int {
 	if cpuCount <= 1 {
 		return 1
 	}
-	blocks := dataSize / BlockSize
+	blocks := dataSize / blockSize
 	if blocks < cpuCount*minBlocksPerWorker {
 		w := blocks / minBlocksPerWorker
 		if w < 1 {
 			w = 1
 		}
+		// 别超过上限，goroutine 开太多光调度就亏了
 		if w > maxWorkers {
 			w = maxWorkers
 		}
@@ -921,23 +1310,45 @@ func getOptimalWorkerCount(dataSize int) int {
 }
 
 // encryptBlocksBatch4 软件 SIMD 4 块批量生成 CTR 密钥流并 XOR 写回 dst，4 组独立变量交错执行提升单核吞吐
-// amd64 平台优先走汇编 SIMD（SSE2 4 块 / AVX2 8 块），尾部回退本软件实现
-func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
-	n := len(src) / BlockSize
+// amd64 平台优先走汇编 SIMD（SSE2 4 块 / AVX2 8 块），arm64 平台走 NEON 4 块，尾部回退本软件实现
+func encryptBlocksBatch4(c *blockCipher, dst, src, counter []byte) {
+	n := len(src) / blockSize
 	if n == 0 {
 		return
+	}
+	// 下面按 n 块整块写 dst，汇编路径还会绕过切片边界检查，先挡住短缓冲
+	if len(dst) < n*blockSize {
+		panic(fmt.Sprintf("bastion: dst must be at least %d bytes", n*blockSize))
+	}
+	// 汇编路径按 32 字节计数器块读取，短 counter 会造成越界读
+	if len(counter) < blockSize {
+		panic(fmt.Sprintf("bastion: counter must be %d bytes", blockSize))
 	}
 	if encryptBlocksDispatch(c, dst, src, counter) {
 		return
 	}
-	// unsafe 一次性加载 nonce 前 24 字节为 6 个 uint32（小端平台语义）
-	ctrPtr := (*[6]uint32)(unsafe.Pointer(&counter[0]))
-	n0 := ctrPtr[0]
-	n1 := ctrPtr[1]
-	n2 := ctrPtr[2]
-	n3 := ctrPtr[3]
-	n4 := ctrPtr[4]
-	n5 := ctrPtr[5]
+	// 软件路径按 4 字节字重解释切片，严格对齐架构上未对齐访问会触发总线错误，
+	// 基址没对齐时逐块走单块加密
+	if uintptr(unsafe.Pointer(&src[0]))&3 != 0 || uintptr(unsafe.Pointer(&dst[0]))&3 != 0 {
+		baseCtrUnaligned := binary.LittleEndian.Uint64(counter[24:32])
+		var ks [blockSize]byte
+		var ctrBuf [blockSize]byte
+		copy(ctrBuf[:24], counter[:24])
+		for i := 0; i < n; i++ {
+			binary.LittleEndian.PutUint64(ctrBuf[24:], baseCtrUnaligned+uint64(i))
+			c.Encrypt(ks[:], ctrBuf[:])
+			off := i * blockSize
+			xorWords(dst[off:off+blockSize], src[off:off+blockSize], ks[:])
+		}
+		return
+	}
+	// nonce 前 24 字节按小端拆成 6 个 uint32
+	n0 := binary.LittleEndian.Uint32(counter[0:4])
+	n1 := binary.LittleEndian.Uint32(counter[4:8])
+	n2 := binary.LittleEndian.Uint32(counter[8:12])
+	n3 := binary.LittleEndian.Uint32(counter[12:16])
+	n4 := binary.LittleEndian.Uint32(counter[16:20])
+	n5 := binary.LittleEndian.Uint32(counter[20:24])
 	baseCtr := binary.LittleEndian.Uint64(counter[24:32])
 	keys := &c.roundKeys
 	rounds := c.rounds
@@ -1026,223 +1437,223 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 			if r&1 == 0 {
 				// G_Mix 4 组（完全展开，独立变量）
 				// 组0
-				s0_0 += rotr32(s2_0, GM_R5)
-				s1_0 += rotr32(s3_0, GM_R5)
+				s0_0 += rotr32(s2_0, gmR5)
+				s1_0 += rotr32(s3_0, gmR5)
 				s6_0 ^= s0_0
 				s7_0 ^= s1_0
-				s6_0 = rotr32(s6_0, GM_R1)
-				s7_0 = rotr32(s7_0, GM_R1)
-				s4_0 += rotr32(s6_0, GM_R6)
-				s5_0 += rotr32(s7_0, GM_R6)
+				s6_0 = rotr32(s6_0, gmR1)
+				s7_0 = rotr32(s7_0, gmR1)
+				s4_0 += rotr32(s6_0, gmR6)
+				s5_0 += rotr32(s7_0, gmR6)
 				s2_0 ^= s4_0
 				s3_0 ^= s5_0
-				s2_0 = rotr32(s2_0, GM_R2)
-					s3_0 = rotr32(s3_0, GM_R2)
-					s0_0 ^= rotr32(s4_0, GM_R9)
-					s1_0 ^= rotr32(s5_0, GM_R9)
-					s0_0 += rotr32(s2_0, GM_R7)
-					s1_0 += rotr32(s3_0, GM_R7)
-					s6_0 ^= s0_0
-					s7_0 ^= s1_0
-					s6_0 = rotr32(s6_0, GM_R3)
-					s7_0 = rotr32(s7_0, GM_R3)
-					s4_0 += rotr32(s6_0, GM_R8)
-					s5_0 += rotr32(s7_0, GM_R8)
-					s2_0 ^= s4_0
-					s3_0 ^= s5_0
-					s2_0 = rotr32(s2_0, GM_R4)
-					s3_0 = rotr32(s3_0, GM_R4)
-					// 组1
-				s0_1 += rotr32(s2_1, GM_R5)
-				s1_1 += rotr32(s3_1, GM_R5)
+				s2_0 = rotr32(s2_0, gmR2)
+				s3_0 = rotr32(s3_0, gmR2)
+				s0_0 ^= rotr32(s4_0, gmR9)
+				s1_0 ^= rotr32(s5_0, gmR9)
+				s0_0 += rotr32(s2_0, gmR7)
+				s1_0 += rotr32(s3_0, gmR7)
+				s6_0 ^= s0_0
+				s7_0 ^= s1_0
+				s6_0 = rotr32(s6_0, gmR3)
+				s7_0 = rotr32(s7_0, gmR3)
+				s4_0 += rotr32(s6_0, gmR8)
+				s5_0 += rotr32(s7_0, gmR8)
+				s2_0 ^= s4_0
+				s3_0 ^= s5_0
+				s2_0 = rotr32(s2_0, gmR4)
+				s3_0 = rotr32(s3_0, gmR4)
+				// 组1
+				s0_1 += rotr32(s2_1, gmR5)
+				s1_1 += rotr32(s3_1, gmR5)
 				s6_1 ^= s0_1
 				s7_1 ^= s1_1
-				s6_1 = rotr32(s6_1, GM_R1)
-				s7_1 = rotr32(s7_1, GM_R1)
-				s4_1 += rotr32(s6_1, GM_R6)
-				s5_1 += rotr32(s7_1, GM_R6)
+				s6_1 = rotr32(s6_1, gmR1)
+				s7_1 = rotr32(s7_1, gmR1)
+				s4_1 += rotr32(s6_1, gmR6)
+				s5_1 += rotr32(s7_1, gmR6)
 				s2_1 ^= s4_1
 				s3_1 ^= s5_1
-				s2_1 = rotr32(s2_1, GM_R2)
-					s3_1 = rotr32(s3_1, GM_R2)
-					s0_1 ^= rotr32(s4_1, GM_R9)
-					s1_1 ^= rotr32(s5_1, GM_R9)
-					s0_1 += rotr32(s2_1, GM_R7)
-				s1_1 += rotr32(s3_1, GM_R7)
+				s2_1 = rotr32(s2_1, gmR2)
+				s3_1 = rotr32(s3_1, gmR2)
+				s0_1 ^= rotr32(s4_1, gmR9)
+				s1_1 ^= rotr32(s5_1, gmR9)
+				s0_1 += rotr32(s2_1, gmR7)
+				s1_1 += rotr32(s3_1, gmR7)
 				s6_1 ^= s0_1
 				s7_1 ^= s1_1
-				s6_1 = rotr32(s6_1, GM_R3)
-				s7_1 = rotr32(s7_1, GM_R3)
-				s4_1 += rotr32(s6_1, GM_R8)
-				s5_1 += rotr32(s7_1, GM_R8)
+				s6_1 = rotr32(s6_1, gmR3)
+				s7_1 = rotr32(s7_1, gmR3)
+				s4_1 += rotr32(s6_1, gmR8)
+				s5_1 += rotr32(s7_1, gmR8)
 				s2_1 ^= s4_1
 				s3_1 ^= s5_1
-				s2_1 = rotr32(s2_1, GM_R4)
-				s3_1 = rotr32(s3_1, GM_R4)
+				s2_1 = rotr32(s2_1, gmR4)
+				s3_1 = rotr32(s3_1, gmR4)
 				// 组2
-				s0_2 += rotr32(s2_2, GM_R5)
-				s1_2 += rotr32(s3_2, GM_R5)
+				s0_2 += rotr32(s2_2, gmR5)
+				s1_2 += rotr32(s3_2, gmR5)
 				s6_2 ^= s0_2
 				s7_2 ^= s1_2
-				s6_2 = rotr32(s6_2, GM_R1)
-				s7_2 = rotr32(s7_2, GM_R1)
-				s4_2 += rotr32(s6_2, GM_R6)
-				s5_2 += rotr32(s7_2, GM_R6)
+				s6_2 = rotr32(s6_2, gmR1)
+				s7_2 = rotr32(s7_2, gmR1)
+				s4_2 += rotr32(s6_2, gmR6)
+				s5_2 += rotr32(s7_2, gmR6)
 				s2_2 ^= s4_2
 				s3_2 ^= s5_2
-				s2_2 = rotr32(s2_2, GM_R2)
-					s3_2 = rotr32(s3_2, GM_R2)
-					s0_2 ^= rotr32(s4_2, GM_R9)
-					s1_2 ^= rotr32(s5_2, GM_R9)
-					s0_2 += rotr32(s2_2, GM_R7)
-				s1_2 += rotr32(s3_2, GM_R7)
+				s2_2 = rotr32(s2_2, gmR2)
+				s3_2 = rotr32(s3_2, gmR2)
+				s0_2 ^= rotr32(s4_2, gmR9)
+				s1_2 ^= rotr32(s5_2, gmR9)
+				s0_2 += rotr32(s2_2, gmR7)
+				s1_2 += rotr32(s3_2, gmR7)
 				s6_2 ^= s0_2
 				s7_2 ^= s1_2
-				s6_2 = rotr32(s6_2, GM_R3)
-				s7_2 = rotr32(s7_2, GM_R3)
-				s4_2 += rotr32(s6_2, GM_R8)
-				s5_2 += rotr32(s7_2, GM_R8)
+				s6_2 = rotr32(s6_2, gmR3)
+				s7_2 = rotr32(s7_2, gmR3)
+				s4_2 += rotr32(s6_2, gmR8)
+				s5_2 += rotr32(s7_2, gmR8)
 				s2_2 ^= s4_2
 				s3_2 ^= s5_2
-				s2_2 = rotr32(s2_2, GM_R4)
-				s3_2 = rotr32(s3_2, GM_R4)
+				s2_2 = rotr32(s2_2, gmR4)
+				s3_2 = rotr32(s3_2, gmR4)
 				// 组3
-				s0_3 += rotr32(s2_3, GM_R5)
-				s1_3 += rotr32(s3_3, GM_R5)
+				s0_3 += rotr32(s2_3, gmR5)
+				s1_3 += rotr32(s3_3, gmR5)
 				s6_3 ^= s0_3
 				s7_3 ^= s1_3
-				s6_3 = rotr32(s6_3, GM_R1)
-				s7_3 = rotr32(s7_3, GM_R1)
-				s4_3 += rotr32(s6_3, GM_R6)
-				s5_3 += rotr32(s7_3, GM_R6)
+				s6_3 = rotr32(s6_3, gmR1)
+				s7_3 = rotr32(s7_3, gmR1)
+				s4_3 += rotr32(s6_3, gmR6)
+				s5_3 += rotr32(s7_3, gmR6)
 				s2_3 ^= s4_3
 				s3_3 ^= s5_3
-				s2_3 = rotr32(s2_3, GM_R2)
-					s3_3 = rotr32(s3_3, GM_R2)
-					s0_3 ^= rotr32(s4_3, GM_R9)
-					s1_3 ^= rotr32(s5_3, GM_R9)
-					s0_3 += rotr32(s2_3, GM_R7)
-				s1_3 += rotr32(s3_3, GM_R7)
+				s2_3 = rotr32(s2_3, gmR2)
+				s3_3 = rotr32(s3_3, gmR2)
+				s0_3 ^= rotr32(s4_3, gmR9)
+				s1_3 ^= rotr32(s5_3, gmR9)
+				s0_3 += rotr32(s2_3, gmR7)
+				s1_3 += rotr32(s3_3, gmR7)
 				s6_3 ^= s0_3
 				s7_3 ^= s1_3
-				s6_3 = rotr32(s6_3, GM_R3)
-				s7_3 = rotr32(s7_3, GM_R3)
-				s4_3 += rotr32(s6_3, GM_R8)
-				s5_3 += rotr32(s7_3, GM_R8)
+				s6_3 = rotr32(s6_3, gmR3)
+				s7_3 = rotr32(s7_3, gmR3)
+				s4_3 += rotr32(s6_3, gmR8)
+				s5_3 += rotr32(s7_3, gmR8)
 				s2_3 ^= s4_3
 				s3_3 ^= s5_3
-				s2_3 = rotr32(s2_3, GM_R4)
-				s3_3 = rotr32(s3_3, GM_R4)
+				s2_3 = rotr32(s2_3, gmR4)
+				s3_3 = rotr32(s3_3, gmR4)
 			} else {
 				// H_Mix 4 组（完全展开，独立变量）
 				// 组0
-				s0_0 += rotr32(s2_0, HM_R5)
-				s1_0 += rotr32(s3_0, HM_R5)
+				s0_0 += rotr32(s2_0, hmR5)
+				s1_0 += rotr32(s3_0, hmR5)
 				s6_0 ^= s0_0
 				s7_0 ^= s1_0
-				s6_0 = rotr32(s6_0, HM_R1)
-				s7_0 = rotr32(s7_0, HM_R1)
-				s4_0 += rotr32(s6_0, HM_R6)
-				s5_0 += rotr32(s7_0, HM_R6)
+				s6_0 = rotr32(s6_0, hmR1)
+				s7_0 = rotr32(s7_0, hmR1)
+				s4_0 += rotr32(s6_0, hmR6)
+				s5_0 += rotr32(s7_0, hmR6)
 				s2_0 ^= s4_0
 				s3_0 ^= s5_0
-				s2_0 = rotr32(s2_0, HM_R2)
-					s3_0 = rotr32(s3_0, HM_R2)
-					s0_0 ^= rotr32(s4_0, HM_R9)
-					s1_0 ^= rotr32(s5_0, HM_R9)
-					s0_0 += rotr32(s2_0, HM_R7)
-				s1_0 += rotr32(s3_0, HM_R7)
+				s2_0 = rotr32(s2_0, hmR2)
+				s3_0 = rotr32(s3_0, hmR2)
+				s0_0 ^= rotr32(s4_0, hmR9)
+				s1_0 ^= rotr32(s5_0, hmR9)
+				s0_0 += rotr32(s2_0, hmR7)
+				s1_0 += rotr32(s3_0, hmR7)
 				s6_0 ^= s0_0
 				s7_0 ^= s1_0
-				s6_0 = rotr32(s6_0, HM_R3)
-				s7_0 = rotr32(s7_0, HM_R3)
-				s4_0 += rotr32(s6_0, HM_R8)
-				s5_0 += rotr32(s7_0, HM_R8)
+				s6_0 = rotr32(s6_0, hmR3)
+				s7_0 = rotr32(s7_0, hmR3)
+				s4_0 += rotr32(s6_0, hmR8)
+				s5_0 += rotr32(s7_0, hmR8)
 				s2_0 ^= s4_0
 				s3_0 ^= s5_0
-				s2_0 = rotr32(s2_0, HM_R4)
-				s3_0 = rotr32(s3_0, HM_R4)
+				s2_0 = rotr32(s2_0, hmR4)
+				s3_0 = rotr32(s3_0, hmR4)
 				// 组1
-				s0_1 += rotr32(s2_1, HM_R5)
-				s1_1 += rotr32(s3_1, HM_R5)
+				s0_1 += rotr32(s2_1, hmR5)
+				s1_1 += rotr32(s3_1, hmR5)
 				s6_1 ^= s0_1
 				s7_1 ^= s1_1
-				s6_1 = rotr32(s6_1, HM_R1)
-				s7_1 = rotr32(s7_1, HM_R1)
-				s4_1 += rotr32(s6_1, HM_R6)
-				s5_1 += rotr32(s7_1, HM_R6)
+				s6_1 = rotr32(s6_1, hmR1)
+				s7_1 = rotr32(s7_1, hmR1)
+				s4_1 += rotr32(s6_1, hmR6)
+				s5_1 += rotr32(s7_1, hmR6)
 				s2_1 ^= s4_1
 				s3_1 ^= s5_1
-				s2_1 = rotr32(s2_1, HM_R2)
-					s3_1 = rotr32(s3_1, HM_R2)
-					s0_1 ^= rotr32(s4_1, HM_R9)
-					s1_1 ^= rotr32(s5_1, HM_R9)
-					s0_1 += rotr32(s2_1, HM_R7)
-				s1_1 += rotr32(s3_1, HM_R7)
+				s2_1 = rotr32(s2_1, hmR2)
+				s3_1 = rotr32(s3_1, hmR2)
+				s0_1 ^= rotr32(s4_1, hmR9)
+				s1_1 ^= rotr32(s5_1, hmR9)
+				s0_1 += rotr32(s2_1, hmR7)
+				s1_1 += rotr32(s3_1, hmR7)
 				s6_1 ^= s0_1
 				s7_1 ^= s1_1
-				s6_1 = rotr32(s6_1, HM_R3)
-				s7_1 = rotr32(s7_1, HM_R3)
-				s4_1 += rotr32(s6_1, HM_R8)
-				s5_1 += rotr32(s7_1, HM_R8)
+				s6_1 = rotr32(s6_1, hmR3)
+				s7_1 = rotr32(s7_1, hmR3)
+				s4_1 += rotr32(s6_1, hmR8)
+				s5_1 += rotr32(s7_1, hmR8)
 				s2_1 ^= s4_1
 				s3_1 ^= s5_1
-				s2_1 = rotr32(s2_1, HM_R4)
-				s3_1 = rotr32(s3_1, HM_R4)
+				s2_1 = rotr32(s2_1, hmR4)
+				s3_1 = rotr32(s3_1, hmR4)
 				// 组2
-				s0_2 += rotr32(s2_2, HM_R5)
-				s1_2 += rotr32(s3_2, HM_R5)
+				s0_2 += rotr32(s2_2, hmR5)
+				s1_2 += rotr32(s3_2, hmR5)
 				s6_2 ^= s0_2
 				s7_2 ^= s1_2
-				s6_2 = rotr32(s6_2, HM_R1)
-				s7_2 = rotr32(s7_2, HM_R1)
-				s4_2 += rotr32(s6_2, HM_R6)
-				s5_2 += rotr32(s7_2, HM_R6)
+				s6_2 = rotr32(s6_2, hmR1)
+				s7_2 = rotr32(s7_2, hmR1)
+				s4_2 += rotr32(s6_2, hmR6)
+				s5_2 += rotr32(s7_2, hmR6)
 				s2_2 ^= s4_2
 				s3_2 ^= s5_2
-				s2_2 = rotr32(s2_2, HM_R2)
-					s3_2 = rotr32(s3_2, HM_R2)
-					s0_2 ^= rotr32(s4_2, HM_R9)
-					s1_2 ^= rotr32(s5_2, HM_R9)
-					s0_2 += rotr32(s2_2, HM_R7)
-				s1_2 += rotr32(s3_2, HM_R7)
+				s2_2 = rotr32(s2_2, hmR2)
+				s3_2 = rotr32(s3_2, hmR2)
+				s0_2 ^= rotr32(s4_2, hmR9)
+				s1_2 ^= rotr32(s5_2, hmR9)
+				s0_2 += rotr32(s2_2, hmR7)
+				s1_2 += rotr32(s3_2, hmR7)
 				s6_2 ^= s0_2
 				s7_2 ^= s1_2
-				s6_2 = rotr32(s6_2, HM_R3)
-				s7_2 = rotr32(s7_2, HM_R3)
-				s4_2 += rotr32(s6_2, HM_R8)
-				s5_2 += rotr32(s7_2, HM_R8)
+				s6_2 = rotr32(s6_2, hmR3)
+				s7_2 = rotr32(s7_2, hmR3)
+				s4_2 += rotr32(s6_2, hmR8)
+				s5_2 += rotr32(s7_2, hmR8)
 				s2_2 ^= s4_2
 				s3_2 ^= s5_2
-				s2_2 = rotr32(s2_2, HM_R4)
-				s3_2 = rotr32(s3_2, HM_R4)
+				s2_2 = rotr32(s2_2, hmR4)
+				s3_2 = rotr32(s3_2, hmR4)
 				// 组3
-				s0_3 += rotr32(s2_3, HM_R5)
-				s1_3 += rotr32(s3_3, HM_R5)
+				s0_3 += rotr32(s2_3, hmR5)
+				s1_3 += rotr32(s3_3, hmR5)
 				s6_3 ^= s0_3
 				s7_3 ^= s1_3
-				s6_3 = rotr32(s6_3, HM_R1)
-				s7_3 = rotr32(s7_3, HM_R1)
-				s4_3 += rotr32(s6_3, HM_R6)
-				s5_3 += rotr32(s7_3, HM_R6)
+				s6_3 = rotr32(s6_3, hmR1)
+				s7_3 = rotr32(s7_3, hmR1)
+				s4_3 += rotr32(s6_3, hmR6)
+				s5_3 += rotr32(s7_3, hmR6)
 				s2_3 ^= s4_3
 				s3_3 ^= s5_3
-				s2_3 = rotr32(s2_3, HM_R2)
-					s3_3 = rotr32(s3_3, HM_R2)
-					s0_3 ^= rotr32(s4_3, HM_R9)
-					s1_3 ^= rotr32(s5_3, HM_R9)
-					s0_3 += rotr32(s2_3, HM_R7)
-				s1_3 += rotr32(s3_3, HM_R7)
+				s2_3 = rotr32(s2_3, hmR2)
+				s3_3 = rotr32(s3_3, hmR2)
+				s0_3 ^= rotr32(s4_3, hmR9)
+				s1_3 ^= rotr32(s5_3, hmR9)
+				s0_3 += rotr32(s2_3, hmR7)
+				s1_3 += rotr32(s3_3, hmR7)
 				s6_3 ^= s0_3
 				s7_3 ^= s1_3
-				s6_3 = rotr32(s6_3, HM_R3)
-				s7_3 = rotr32(s7_3, HM_R3)
-				s4_3 += rotr32(s6_3, HM_R8)
-				s5_3 += rotr32(s7_3, HM_R8)
+				s6_3 = rotr32(s6_3, hmR3)
+				s7_3 = rotr32(s7_3, hmR3)
+				s4_3 += rotr32(s6_3, hmR8)
+				s5_3 += rotr32(s7_3, hmR8)
 				s2_3 ^= s4_3
 				s3_3 ^= s5_3
-				s2_3 = rotr32(s2_3, HM_R4)
-				s3_3 = rotr32(s3_3, HM_R4)
+				s2_3 = rotr32(s2_3, hmR4)
+				s3_3 = rotr32(s3_3, hmR4)
 			}
 
 			// ShiftRows 4 组：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
@@ -1330,7 +1741,7 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 		s7_3 ^= k7
 
 		// 用 unsafe 指针批量 XOR 写出 4 块
-		off := i * BlockSize
+		off := i * blockSize
 		dstPtr := (*[8]uint32)(unsafe.Pointer(&dst[off]))
 		srcPtr := (*[8]uint32)(unsafe.Pointer(&src[off]))
 		dstPtr[0] = srcPtr[0] ^ s0_0
@@ -1342,7 +1753,7 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 		dstPtr[6] = srcPtr[6] ^ s6_0
 		dstPtr[7] = srcPtr[7] ^ s7_0
 
-		off += BlockSize
+		off += blockSize
 		dstPtr = (*[8]uint32)(unsafe.Pointer(&dst[off]))
 		srcPtr = (*[8]uint32)(unsafe.Pointer(&src[off]))
 		dstPtr[0] = srcPtr[0] ^ s0_1
@@ -1354,7 +1765,7 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 		dstPtr[6] = srcPtr[6] ^ s6_1
 		dstPtr[7] = srcPtr[7] ^ s7_1
 
-		off += BlockSize
+		off += blockSize
 		dstPtr = (*[8]uint32)(unsafe.Pointer(&dst[off]))
 		srcPtr = (*[8]uint32)(unsafe.Pointer(&src[off]))
 		dstPtr[0] = srcPtr[0] ^ s0_2
@@ -1366,7 +1777,7 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 		dstPtr[6] = srcPtr[6] ^ s6_2
 		dstPtr[7] = srcPtr[7] ^ s7_2
 
-		off += BlockSize
+		off += blockSize
 		dstPtr = (*[8]uint32)(unsafe.Pointer(&dst[off]))
 		srcPtr = (*[8]uint32)(unsafe.Pointer(&src[off]))
 		dstPtr[0] = srcPtr[0] ^ s0_3
@@ -1381,20 +1792,20 @@ func encryptBlocksBatch4(c *BlockCipher, dst, src, counter []byte) {
 
 	// 尾部不足 4 块：用单块 Encrypt 处理
 	if i < n {
-		var ks [BlockSize]byte
-		var ctrBuf [BlockSize]byte
+		var ks [blockSize]byte
+		var ctrBuf [blockSize]byte
 		copy(ctrBuf[:24], counter[:24])
 		for ; i < n; i++ {
 			binary.LittleEndian.PutUint64(ctrBuf[24:], baseCtr+uint64(i))
 			c.Encrypt(ks[:], ctrBuf[:])
-			off := i * BlockSize
-			xorWords(dst[off:off+BlockSize], src[off:off+BlockSize], ks[:])
+			off := i * blockSize
+			xorWords(dst[off:off+blockSize], src[off:off+blockSize], ks[:])
 		}
 	}
 }
 
-// ctrCryptParallel 多核并行 CTR 加密/解密，dst/src 长度须为 BlockSize 整数倍
-func ctrCryptParallel(c *BlockCipher, dst, src, counter []byte) {
+// ctrCryptParallel 多核并行 CTR 加密/解密，dst/src 长度须为 blockSize 整数倍
+func ctrCryptParallel(c *blockCipher, dst, src, counter []byte) {
 	n := len(src)
 	workers := getOptimalWorkerCount(n)
 	if workers <= 1 {
@@ -1402,7 +1813,7 @@ func ctrCryptParallel(c *BlockCipher, dst, src, counter []byte) {
 		return
 	}
 
-	blocks := n / BlockSize
+	blocks := n / blockSize
 	blocksPerWorker := (blocks + workers - 1) / workers
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1420,14 +1831,14 @@ func ctrCryptParallel(c *BlockCipher, dst, src, counter []byte) {
 		}
 
 		// 每个 worker 独立的 counter 副本（前 24B nonce + 推进后的计数器）
-		ctr := make([]byte, BlockSize)
+		ctr := make([]byte, blockSize)
 		copy(ctr[:24], counter[:24])
 		binary.LittleEndian.PutUint64(ctr[24:], baseCtr+uint64(startBlock))
 
 		go func(startIdx, endIdx int, ctr []byte) {
 			defer wg.Done()
-			startOff := startIdx * BlockSize
-			endOff := endIdx * BlockSize
+			startOff := startIdx * blockSize
+			endOff := endIdx * blockSize
 			encryptBlocksBatch4(c, dst[startOff:endOff], src[startOff:endOff], ctr)
 		}(startBlock, endBlock, ctr)
 	}
@@ -1438,252 +1849,62 @@ func ctrCryptParallel(c *BlockCipher, dst, src, counter []byte) {
 
 // cbcEncryptBlock src XOR prev 后内联加密，写 dst 并更新 prev。
 // 合并 xorBytes + block.Encrypt + copy(prev) 为一步：unsafe 批量 XOR + 寄存器内联加密
-func cbcEncryptBlock(c *BlockCipher, dst, src, prev []byte) {
+func cbcEncryptBlock(c *blockCipher, dst, src, prev []byte) {
+	// 下面按整块 32 字节读写，切片不足一块会越界读写内存，入口先拦掉
+	if len(src) < blockSize || len(dst) < blockSize || len(prev) < blockSize {
+		panic("bastion: cbcEncryptBlock buffer smaller than block size")
+	}
+	// 按 4 字节字重解释切片要求基址 4 字节对齐，严格对齐架构上未对齐访问会触发总线错误；
+	// 基址没对齐时逐字小端读写，不依赖任何对齐
+	if uintptr(unsafe.Pointer(&src[0]))&3 != 0 || uintptr(unsafe.Pointer(&dst[0]))&3 != 0 {
+		var q [blockWords]uint32
+		for i := 0; i < blockWords; i++ {
+			q[i] = binary.LittleEndian.Uint32(src[i*4:]) ^ binary.LittleEndian.Uint32(prev[i*4:])
+		}
+		q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7] = encryptBlockInline(
+			q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], c.rounds, &c.roundKeys)
+		for i := 0; i < blockWords; i++ {
+			binary.LittleEndian.PutUint32(dst[i*4:], q[i])
+		}
+		copy(prev[:], dst[:])
+		return
+	}
 	s := *(*[blockWords]uint32)(unsafe.Pointer(&src[0]))
-	s64 := (*[4]uint64)(unsafe.Pointer(&s))
-	p64 := (*[4]uint64)(unsafe.Pointer(&prev[0]))
-	s64[0] ^= p64[0]
-	s64[1] ^= p64[1]
-	s64[2] ^= p64[2]
-	s64[3] ^= p64[3]
+	// prev 逐字异或，避免把 4 字节对齐的局部数组再当成 uint64 读写
+	for i := 0; i < blockWords; i++ {
+		s[i] ^= binary.LittleEndian.Uint32(prev[i*4:])
+	}
 
 	s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7] = encryptBlockInline(
 		s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], c.rounds, &c.roundKeys)
 
 	*(*[blockWords]uint32)(unsafe.Pointer(&dst[0])) = s
-	*(*[4]uint64)(unsafe.Pointer(&prev[0])) = *(*[4]uint64)(unsafe.Pointer(&dst[0]))
-}
-
-// CBCEncryptStream Bastion-CBC 流式加密，从 r 读取写入 w。
-// 内部 4MB 缓冲池逐块读取，PKCS#7 填充在 EOF 时完成
-func CBCEncryptStream(key, iv []byte, r io.Reader, w io.Writer) error {
-	if len(key) != 32 {
-		return fmt.Errorf("bastion CBC: key must be 32 bytes")
-	}
-	if len(iv) != BlockSize {
-		return fmt.Errorf("bastion CBC: iv must be %d bytes", BlockSize)
-	}
-
-	block, err := NewCipher(key)
-	if err != nil {
-		return fmt.Errorf("bastion CBC: %w", err)
-	}
-	defer block.Zeroize()
-
-	bufPtr := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(bufPtr)
-	buf := *bufPtr
-
-	var prev [BlockSize]byte
-	copy(prev[:], iv)
-	carryLen := 0
-	emptyReads := 0
-
-	for {
-		n, err := r.Read(buf[carryLen:])
-		if n == 0 && err == nil {
-			emptyReads++
-			if emptyReads > maxEmptyReads {
-				return fmt.Errorf("bastion CBC: %w", io.ErrNoProgress)
-			}
-		} else {
-			emptyReads = 0
-		}
-		if n > 0 {
-			end := carryLen + n
-			data := buf[:end]
-			fullEnd := (end / BlockSize) * BlockSize
-			for i := 0; i < fullEnd; i += BlockSize {
-				blk := data[i : i+BlockSize]
-				cbcEncryptBlock(block, blk, blk, prev[:])
-			}
-			if _, werr := w.Write(data[:fullEnd]); werr != nil {
-				return fmt.Errorf("bastion CBC: write error: %w", werr)
-			}
-			leftover := end - fullEnd
-			copy(buf[:leftover], buf[fullEnd:end])
-			carryLen = leftover
-		}
-		if err == io.EOF {
-			// PKCS#7填充：至少1字节填充，空输入也会扩展为一个完整块。
-			padLen := BlockSize - carryLen
-			if padLen == 0 {
-				padLen = BlockSize
-			}
-			var final [BlockSize]byte
-			copy(final[:], buf[:carryLen])
-			padByte := byte(padLen)
-			for i := carryLen; i < BlockSize; i++ {
-				final[i] = padByte
-			}
-			cbcEncryptBlock(block, final[:], final[:], prev[:])
-			if _, werr := w.Write(final[:]); werr != nil {
-				return fmt.Errorf("bastion CBC: write error: %w", werr)
-			}
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("bastion CBC: read error: %w", err)
-		}
-	}
-}
-
-// CBCDecryptStream Bastion-CBC 流式解密，保留末块 EOF 时做常量时间 PKCS#7 去填充
-func CBCDecryptStream(key, iv []byte, r io.Reader, w io.Writer) error {
-	if len(key) != 32 {
-		return fmt.Errorf("bastion CBC: key must be 32 bytes")
-	}
-	if len(iv) != BlockSize {
-		return fmt.Errorf("bastion CBC: iv must be %d bytes", BlockSize)
-	}
-
-	block, err := NewCipher(key)
-	if err != nil {
-		return fmt.Errorf("bastion CBC: %w", err)
-	}
-	defer block.Zeroize()
-
-	bufPtr := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(bufPtr)
-	buf := *bufPtr
-
-	// 批量解密缓冲：累积非末尾块，批量解密（≥64KB 自动多核）后统一 XOR 链并写出
-	batchSrcPtr := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(batchSrcPtr)
-	batchSrc := (*batchSrcPtr)[:len(buf)]
-	batchDstPtr := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(batchDstPtr)
-	batchDst := (*batchDstPtr)[:len(buf)]
-	batchCap := len(batchSrc) / BlockSize
-
-	var prev [BlockSize]byte
-	copy(prev[:], iv)
-	var pending [BlockSize]byte
-	hasPending := false
-	carryLen := 0
-	batchCount := 0
-	var batchErr error
-	flushBatch := func() {
-		if batchCount == 0 || batchErr != nil {
-			return
-		}
-		batchBytes := batchCount * BlockSize
-		cbcDecryptBlocks(block, batchDst[:batchBytes], batchSrc[:batchBytes])
-		for i := 0; i < batchCount; i++ {
-			off := i * BlockSize
-			xorBytes(batchDst[off:off+BlockSize], prev[:])
-			copy(prev[:], batchSrc[off:off+BlockSize])
-		}
-		if _, werr := w.Write(batchDst[:batchBytes]); werr != nil {
-			batchErr = fmt.Errorf("bastion CBC: write error: %w", werr)
-		}
-		batchCount = 0
-	}
-
-	emptyReads := 0
-	for {
-		n, err := r.Read(buf[carryLen:])
-		if n == 0 && err == nil {
-			emptyReads++
-			if emptyReads > maxEmptyReads {
-				return fmt.Errorf("bastion CBC: %w", io.ErrNoProgress)
-			}
-		} else {
-			emptyReads = 0
-		}
-		if n > 0 {
-			end := carryLen + n
-			data := buf[:end]
-			fullEnd := (end / BlockSize) * BlockSize
-			for i := 0; i < fullEnd; i += BlockSize {
-				blk := data[i : i+BlockSize]
-				if hasPending {
-					copy(batchSrc[batchCount*BlockSize:], pending[:])
-					batchCount++
-					if batchCount == batchCap {
-						flushBatch()
-					}
-				}
-				copy(pending[:], blk)
-				hasPending = true
-			}
-			if batchErr != nil {
-				return batchErr
-			}
-			leftover := end - fullEnd
-			copy(buf[:leftover], buf[fullEnd:end])
-			carryLen = leftover
-		}
-		if err == io.EOF {
-			flushBatch()
-			if batchErr != nil {
-				return batchErr
-			}
-			if carryLen != 0 {
-				return fmt.Errorf("bastion CBC: invalid ciphertext length")
-			}
-			if !hasPending {
-				return fmt.Errorf("bastion CBC: invalid ciphertext length")
-			}
-			var plain [BlockSize]byte
-			block.Decrypt(plain[:], pending[:])
-			xorBytes(plain[:], prev[:])
-
-			// 常量时间验证 PKCS#7 填充。
-			padLen := int(plain[BlockSize-1])
-			pad := uint32(padLen)
-			bad := byte(((pad-1)>>31)|((uint32(BlockSize)-pad)>>31)) & 1
-			for i := 0; i < BlockSize; i++ {
-				b := plain[BlockSize-1-i]
-				idxDiff := uint32(int32(padLen - i - 1))
-				mask := byte(0) - byte((idxDiff>>31)^1)
-				bad |= (b ^ byte(padLen)) & mask
-			}
-			if subtle.ConstantTimeEq(int32(bad), 0) != 1 {
-				return fmt.Errorf("bastion CBC: invalid padding")
-			}
-			writeLen := BlockSize - padLen
-			if writeLen > 0 {
-				if _, werr := w.Write(plain[:writeLen]); werr != nil {
-					return fmt.Errorf("bastion CBC: write error: %w", werr)
-				}
-			}
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("bastion CBC: read error: %w", err)
-		}
-	}
-}
-
-// CBCEncrypt CBC 加密（字节级，流式输出）
-func CBCEncrypt(key, iv, plaintext []byte, w io.Writer) error {
-	return CBCEncryptStream(key, iv, bytes.NewReader(plaintext), w)
-}
-
-// CBCDecrypt CBC 解密（字节级，流式输出）
-func CBCDecrypt(key, iv, ciphertext []byte, w io.Writer) error {
-	return CBCDecryptStream(key, iv, bytes.NewReader(ciphertext), w)
-}
-
-// CBCEncryptBytes CBC 加密返回密文字节
-func CBCEncryptBytes(key, iv, plaintext []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	buf.Grow(len(plaintext) + BlockSize)
-	if err := CBCEncryptStream(key, iv, bytes.NewReader(plaintext), &buf); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	copy(prev[:], dst[:])
 }
 
 // decryptBlocksBatch4 4 块粒度批量解密 CBC 密文块（仅解密，不含 XOR 链），4 块之间无数据依赖
-// amd64 平台优先走汇编 SIMD（SSE2 一次 4 块，尾部回退单块），不可用时走下面的软件实现
-func decryptBlocksBatch4(c *BlockCipher, dst, src []byte) {
-	n := len(src) / BlockSize
+// amd64 平台优先走汇编 SIMD（SSE2 一次 4 块，尾部回退单块），arm64 平台走 NEON 4 块，不可用时走软件实现
+func decryptBlocksBatch4(c *blockCipher, dst, src []byte) {
+	n := len(src) / blockSize
 	if n == 0 {
 		return
 	}
+	// 下面按 n 块整块写 dst，汇编路径还会绕过切片边界检查，先挡住短缓冲
+	if len(dst) < n*blockSize {
+		panic(fmt.Sprintf("bastion: dst must be at least %d bytes", n*blockSize))
+	}
 	if decryptFromInputDispatch(c, dst, src) {
+		return
+	}
+	// 软件路径按 4 字节字重解释切片，严格对齐架构上未对齐访问会触发总线错误，
+	// 基址没对齐时先复制成局部整块再解密
+	if uintptr(unsafe.Pointer(&src[0]))&3 != 0 || uintptr(unsafe.Pointer(&dst[0]))&3 != 0 {
+		for i := 0; i < n; i++ {
+			off := i * blockSize
+			var blk [blockSize]byte
+			copy(blk[:], src[off:off+blockSize])
+			c.Decrypt(dst[off:off+blockSize], blk[:])
+		}
 		return
 	}
 	keys := &c.roundKeys
@@ -1691,10 +1912,10 @@ func decryptBlocksBatch4(c *BlockCipher, dst, src []byte) {
 
 	i := 0
 	for ; i+3 < n; i += 4 {
-		off0 := i * BlockSize
-		off1 := off0 + BlockSize
-		off2 := off1 + BlockSize
-		off3 := off2 + BlockSize
+		off0 := i * blockSize
+		off1 := off0 + blockSize
+		off2 := off1 + blockSize
+		off3 := off2 + blockSize
 
 		b0 := *(*[blockWords]uint32)(unsafe.Pointer(&src[off0]))
 		b1 := *(*[blockWords]uint32)(unsafe.Pointer(&src[off1]))
@@ -1718,7 +1939,7 @@ func decryptBlocksBatch4(c *BlockCipher, dst, src []byte) {
 
 	// 尾部不足 4 块：用 decryptBlockInline 单块处理
 	for ; i < n; i++ {
-		off := i * BlockSize
+		off := i * blockSize
 		b := *(*[blockWords]uint32)(unsafe.Pointer(&src[off]))
 		s0, s1, s2, s3, s4, s5, s6, s7 := decryptBlockInline(
 			b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rounds, keys)
@@ -1727,7 +1948,7 @@ func decryptBlocksBatch4(c *BlockCipher, dst, src []byte) {
 }
 
 // cbcDecryptBlocks 批量解密 CBC 密文块，解密步骤互不依赖，可并行
-func cbcDecryptBlocks(c *BlockCipher, dst, src []byte) {
+func cbcDecryptBlocks(c *blockCipher, dst, src []byte) {
 	n := len(src)
 	if n == 0 {
 		return
@@ -1741,7 +1962,7 @@ func cbcDecryptBlocks(c *BlockCipher, dst, src []byte) {
 }
 
 // cbcDecryptBlocksParallel 多核并行解密 CBC 块，每个 worker 内部再用 4 块批量
-func cbcDecryptBlocksParallel(c *BlockCipher, dst, src []byte) {
+func cbcDecryptBlocksParallel(c *blockCipher, dst, src []byte) {
 	n := len(src)
 	workers := getOptimalWorkerCount(n)
 	if workers <= 1 {
@@ -1749,7 +1970,7 @@ func cbcDecryptBlocksParallel(c *BlockCipher, dst, src []byte) {
 		return
 	}
 
-	blocks := n / BlockSize
+	blocks := n / blockSize
 	blocksPerWorker := (blocks + workers - 1) / workers
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1766,8 +1987,8 @@ func cbcDecryptBlocksParallel(c *BlockCipher, dst, src []byte) {
 		}
 		go func(startIdx, endIdx int) {
 			defer wg.Done()
-			startOff := startIdx * BlockSize
-			endOff := endIdx * BlockSize
+			startOff := startIdx * blockSize
+			endOff := endIdx * blockSize
 			decryptBlocksBatch4(c, dst[startOff:endOff], src[startOff:endOff])
 		}(startBlock, endBlock)
 	}
@@ -1775,33 +1996,33 @@ func cbcDecryptBlocksParallel(c *BlockCipher, dst, src []byte) {
 }
 
 // cbcDecryptBulk 批量 CBC 解密：并行解密 → 串行 XOR 链 → 去填充
-func cbcDecryptBulk(c *BlockCipher, iv, dst, ciphertext []byte) (int, error) {
+func cbcDecryptBulk(c *blockCipher, iv, dst, ciphertext []byte) (int, error) {
 	n := len(ciphertext)
-	// 块对齐与输出容量由调用方保证，这里再挡一次，避免下面的 n-BlockSize 取到负下标
-	if n < BlockSize || n%BlockSize != 0 || len(dst) < n {
+	// 块对齐与输出容量由调用方保证，这里再挡一次，避免下面的 n-blockSize 取到负下标
+	if n < blockSize || n%blockSize != 0 || len(dst) < n {
 		return 0, fmt.Errorf("bastion CBC: invalid ciphertext length")
 	}
 	// 第一步：并行/批量解密所有块到 dst
 	cbcDecryptBlocks(c, dst, ciphertext)
 
 	// 第二步：串行 XOR prev 链
-	var prev [BlockSize]byte
+	var prev [blockSize]byte
 	copy(prev[:], iv)
-	var cur [BlockSize]byte
-	for i := 0; i < n; i += BlockSize {
+	var cur [blockSize]byte
+	for i := 0; i < n; i += blockSize {
 		// 先保存本块原始密文再写 dst：dst 与 ciphertext 同一块内存时写出会覆盖待读的密文
-		copy(cur[:], ciphertext[i:i+BlockSize])
-		xorBytes(dst[i:i+BlockSize], prev[:])
+		copy(cur[:], ciphertext[i:i+blockSize])
+		xorBytes(dst[i:i+blockSize], prev[:])
 		copy(prev[:], cur[:])
 	}
 
 	// 第三步：常量时间验证 PKCS#7 填充
-	last := dst[n-BlockSize:]
-	padLen := int(last[BlockSize-1])
+	last := dst[n-blockSize:]
+	padLen := int(last[blockSize-1])
 	pad := uint32(padLen)
-	bad := byte(((pad-1)>>31)|((uint32(BlockSize)-pad)>>31)) & 1
-	for i := 0; i < BlockSize; i++ {
-		b := last[BlockSize-1-i]
+	bad := byte(((pad-1)>>31)|((uint32(blockSize)-pad)>>31)) & 1
+	for i := 0; i < blockSize; i++ {
+		b := last[blockSize-1-i]
 		idxDiff := uint32(int32(padLen - i - 1))
 		mask := byte(0) - byte((idxDiff>>31)^1)
 		bad |= (b ^ byte(padLen)) & mask
@@ -1812,42 +2033,17 @@ func cbcDecryptBulk(c *BlockCipher, iv, dst, ciphertext []byte) (int, error) {
 	return n - padLen, nil
 }
 
-// CBCDecryptBytes CBC 解密返回明文字节，批量解密路径避免流式逐块开销
-func CBCDecryptBytes(key, iv, ciphertext []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion CBC: key must be 32 bytes")
-	}
-	if len(iv) != BlockSize {
-		return nil, fmt.Errorf("bastion CBC: iv must be %d bytes", BlockSize)
-	}
-	if len(ciphertext) == 0 || len(ciphertext)%BlockSize != 0 {
-		return nil, fmt.Errorf("bastion CBC: invalid ciphertext length")
-	}
+// AEAD 认证加密模式
 
-	block, err := NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("bastion CBC: %w", err)
-	}
-	defer block.Zeroize()
-
-	result := make([]byte, len(ciphertext))
-	plainLen, err := cbcDecryptBulk(block, iv, result, ciphertext)
-	if err != nil {
-		return nil, err
-	}
-	return result[:plainLen], nil
-}
-
-// GCM模式
-
-// deriveAEADKeys 从主密钥与 nonce 派生加密和认证子密钥，nonce 作为 HKDF salt
+// deriveAEADKeys 从主密钥与 nonce 派生加密和认证子密钥，实现密钥域分离与 nonce 绑定。
+// nonce 作为 hkdfDerive salt，不同 nonce 产生完全独立的子密钥对
 func deriveAEADKeys(master, nonce []byte) (encKey, macKey []byte, err error) {
-	prk := HKDFExtract(master, nonce)
-	encKey, err = HKDFExpand(prk, []byte("aead-key"), BlockSize)
+	prk := hkdfExtract(master, nonce)
+	encKey, err = hkdfExpand(prk, []byte("aead-key"), blockSize)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bastion AEAD: derive encKey: %w", err)
 	}
-	macKey, err = HKDFExpand(prk, []byte("tag-key"), BlockSize)
+	macKey, err = hkdfExpand(prk, []byte("tag-key"), blockSize)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bastion AEAD: derive macKey: %w", err)
 	}
@@ -1855,7 +2051,7 @@ func deriveAEADKeys(master, nonce []byte) (encKey, macKey []byte, err error) {
 }
 
 // aeadWriteMACLen 写入 AEAD 尾部双长度域：le64(len_aad) || le64(len_ct)
-func aeadWriteMACLen(mac *HMAC, aadLen, ctLen int) {
+func aeadWriteMACLen(mac *hmacState, aadLen, ctLen int) {
 	var lenBuf [16]byte
 	binary.LittleEndian.PutUint64(lenBuf[0:8], uint64(aadLen))
 	binary.LittleEndian.PutUint64(lenBuf[8:16], uint64(ctLen))
@@ -1863,715 +2059,22 @@ func aeadWriteMACLen(mac *HMAC, aadLen, ctLen int) {
 }
 
 // aeadTagFromHMAC 从 HMAC 输出中截取 16 字节认证标签。
-func aeadTagFromHMAC(sum [hashSize]byte) [GCMTagSize]byte {
-	var tag [GCMTagSize]byte
+func aeadTagFromHMAC(sum [hashSize]byte) [tagSize]byte {
+	var tag [tagSize]byte
 	copy(tag[:], sum[:])
 	return tag
 }
 
-// GCMSeal 加密并认证，子密钥从 master key 与 nonce 派生
-func GCMSeal(key, nonce, plaintext, additionalData []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion GCM: key must be 32 bytes")
-	}
-	if len(nonce) != gcmNonceSize {
-		return nil, fmt.Errorf("bastion GCM: nonce must be %d bytes", gcmNonceSize)
-	}
-
-	encKey, macKey, err := deriveAEADKeys(key, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("bastion GCM: %w", err)
-	}
-	// 子密钥用完清零
-	defer zeroizeBytes(encKey)
-	defer zeroizeBytes(macKey)
-
-	// CTR 加密（使用 encKey）
-	ctrBlock, err := NewCipher(encKey)
-	if err != nil {
-		return nil, fmt.Errorf("bastion GCM: %w", err)
-	}
-	defer ctrBlock.Zeroize()
-
-	result := make([]byte, len(plaintext)+GCMTagSize)
-	// 直接批量 CTR（复用 ctrBlock，避免流式逐块开销）
-	ctrEncryptWithBlock(ctrBlock, nonce, result[:len(plaintext)], plaintext)
-
-	// ARX HMAC 认证（使用 macKey），输出取前 16 字节作为标签
-	// macKey 已通过 HKDF(nonce) 隐式绑定 nonce，无需在 HMAC 输入中写入 nonce
-	mac := NewHMAC(macKey)
-	mac.Write(additionalData)
-	mac.Write(result[:len(plaintext)])
-	aeadWriteMACLen(mac, len(additionalData), len(plaintext))
-	tag := aeadTagFromHMAC(mac.Sum())
-	copy(result[len(plaintext):], tag[:])
-
-	return result, nil
-}
-
-// GCMOpen 解密并验证，先验证 tag 再解密，不输出未验证的明文
-func GCMOpen(key, nonce, data, additionalData []byte) ([]byte, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion GCM: key must be 32 bytes")
-	}
-	if len(nonce) != gcmNonceSize {
-		return nil, fmt.Errorf("bastion GCM: nonce must be %d bytes", gcmNonceSize)
-	}
-	if len(data) < GCMTagSize {
-		return nil, fmt.Errorf("bastion GCM: data too short")
-	}
-
-	cipherLen := len(data) - GCMTagSize
-	ct := data[:cipherLen]
-	expectedTag := data[cipherLen:]
-
-	encKey, macKey, err := deriveAEADKeys(key, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("bastion GCM: %w", err)
-	}
-	// 子密钥用完清零
-	defer zeroizeBytes(encKey)
-	defer zeroizeBytes(macKey)
-
-	// 先验证 tag（使用 macKey），验证通过再解密。
-	// macKey 已通过 HKDF(nonce) 隐式绑定 nonce，无需在 HMAC 输入中写入 nonce
-	mac := NewHMAC(macKey)
-	mac.Write(additionalData)
-	mac.Write(ct)
-	aeadWriteMACLen(mac, len(additionalData), cipherLen)
-	actualTag := aeadTagFromHMAC(mac.Sum())
-
-	if subtle.ConstantTimeCompare(actualTag[:], expectedTag) != 1 {
-		return nil, fmt.Errorf("bastion GCM: authentication failed")
-	}
-
-	// tag 验证通过，用 encKey 解密。
-	ctrIV := make([]byte, BlockSize)
-	copy(ctrIV, nonce)
-
-	return ctrEncryptWithIV(encKey, ctrIV, ct)
-}
-
-// AEAD Bastion-CTR + ARX HMAC 认证加密实例，提供 Encrypt/Decrypt 流式 API。
-// 每次操作时从 masterKey 与 nonce 派生子密钥对，用后立即 Zeroize
-type AEAD struct {
-	masterKey []byte // 主密钥，每次操作时与 nonce 一起派生子密钥
-}
-
-// NewAEAD 用 32 字节主密钥构造 AEAD 实例，子密钥在每次操作时按 nonce 派生
-func NewAEAD(key []byte) (*AEAD, error) {
-	if len(key) != 32 {
-		return nil, fmt.Errorf("bastion AEAD: key must be 32 bytes")
-	}
-	mk := make([]byte, 32)
-	copy(mk, key)
-	return &AEAD{masterKey: mk}, nil
-}
-
-// NonceSize 返回 nonce 字节长度
-func (a *AEAD) NonceSize() int { return gcmNonceSize }
-
-// TagSize 返回认证标签字节长度
-func (a *AEAD) TagSize() int { return GCMTagSize }
-
-// Encrypt 用 nonce 和 aad 加密 plaintext，流式输出 ciphertext 并返回认证标签。
-// 双缓冲 + channel 把 CTR 加密和 HMAC 认证并行化
-func (a *AEAD) Encrypt(nonce, aad []byte, plaintext io.Reader, ciphertext io.Writer) (tag []byte, err error) {
-	if len(nonce) != gcmNonceSize {
-		return nil, fmt.Errorf("bastion AEAD: nonce must be %d bytes", gcmNonceSize)
-	}
-
-	// 从 masterKey 与 nonce 派生本次操作的子密钥对
-	encKey, macKey, err := deriveAEADKeys(a.masterKey, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: %w", err)
-	}
-	defer zeroizeBytes(encKey)
-	defer zeroizeBytes(macKey)
-
-	ctrBlock, err := NewCipher(encKey)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: %w", err)
-	}
-	defer ctrBlock.Zeroize()
-
-	// 跟踪 CTR 计数器状态（批量处理需要手动推进）
-	var ctrBuf [BlockSize]byte
-	copy(ctrBuf[:], nonce)
-
-	// 复用 4MB 双缓冲池：每块缓冲既是读入缓冲又是 CTR 加密输出缓冲，省一次 4MB 拷贝
-	outBufPtr1 := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(outBufPtr1)
-	outBuf1 := *outBufPtr1
-	outBufPtr2 := streamBufPool.Get().(*[]byte)
-	defer streamBufPool.Put(outBufPtr2)
-	outBuf2 := *outBufPtr2
-
-	// HMAC goroutine：通过 channel 在后台消费密文并计算 HMAC。
-	// macKey 已通过 HKDF(nonce) 隐式绑定 nonce，无需在 HMAC 输入中写入 nonce
-	type macJob struct {
-		ct   []byte
-		done chan struct{}
-	}
-	macCh := make(chan macJob, 2)
-	tagCh := make(chan [GCMTagSize]byte, 1)
-	go func() {
-		mac := NewHMAC(macKey)
-		mac.Write(aad)
-		ctLen := 0
-		for job := range macCh {
-			mac.Write(job.ct)
-			ctLen += len(job.ct)
-			close(job.done)
-		}
-		aeadWriteMACLen(mac, len(aad), ctLen)
-		tagCh <- aeadTagFromHMAC(mac.Sum())
-	}()
-
-	// 双缓冲：bufs[0]、bufs[1] 交替用于 CTR 加密，
-	// dones[i] 表示 bufs[i] 是否已被 HMAC 消费完毕（可复用）。
-	bufs := [2][]byte{outBuf1, outBuf2}
-	bufCap := len(bufs[0])
-	dones := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
-	close(dones[0])
-	close(dones[1])
-
-	// pending 保留不足一个块的明文尾部，跨读取边界累积，直到凑成完整块或 EOF。
-	pending := make([]byte, 0, BlockSize-1)
-
-	cur := 0
-	emptyReads := 0
-	for {
-		// 等待当前输出缓冲可用（HMAC 已处理完上一轮该缓冲的数据）
-		<-dones[cur]
-
-		// 先把上轮遗留的不足块尾部放到缓冲开头，与新读入的明文衔接。
-		if len(pending) > 0 {
-			copy(bufs[cur], pending)
-		}
-		n, readErr := plaintext.Read(bufs[cur][len(pending):bufCap])
-		if n == 0 && readErr == nil {
-			// 连续空读不是 EOF，一直读下去就是死循环，达到上限就按无进展退出
-			emptyReads++
-			if emptyReads > maxEmptyReads {
-				close(macCh)
-				<-tagCh
-				return nil, fmt.Errorf("bastion AEAD: %w", io.ErrNoProgress)
-			}
-		} else {
-			emptyReads = 0
-		}
-		if n > 0 {
-			// 只处理完整块；剩余字节留到下一轮或 EOF 时处理。
-			combinedLen := len(pending) + n
-			fullEnd := (combinedLen / BlockSize) * BlockSize
-			if fullEnd > 0 {
-				// 大数据量按 64KB 阈值走多核并行 CTR（与解密路径一致），小块保持 4 块批量
-				if fullEnd >= parallelThreshold {
-					ctrCryptParallel(ctrBlock, bufs[cur][:fullEnd], bufs[cur][:fullEnd], ctrBuf[:])
-				} else {
-					encryptBlocksBatch4(ctrBlock, bufs[cur][:fullEnd], bufs[cur][:fullEnd], ctrBuf[:])
-				}
-				blocks := fullEnd / BlockSize
-				baseCtr := binary.LittleEndian.Uint64(ctrBuf[ctrCounterSize:]) + uint64(blocks)
-				binary.LittleEndian.PutUint64(ctrBuf[ctrCounterSize:], baseCtr)
-			}
-
-			// 保留未凑成完整块的尾部。
-			pending = append(pending[:0], bufs[cur][fullEnd:combinedLen]...)
-
-			// 为该缓冲准备新的 done 信号，供下一轮复用前等待
-			dones[cur] = make(chan struct{})
-
-			// 发送密文给 HMAC goroutine
-			macCh <- macJob{ct: bufs[cur][:fullEnd], done: dones[cur]}
-
-			// 写入 ciphertext Writer
-			if _, werr := ciphertext.Write(bufs[cur][:fullEnd]); werr != nil {
-				close(macCh)
-				<-tagCh
-				return nil, fmt.Errorf("bastion AEAD: %w", werr)
-			}
-
-			cur = 1 - cur
-		}
-
-		if readErr != nil {
-			if readErr == io.EOF {
-				break
-			}
-			close(macCh)
-			<-tagCh
-			return nil, fmt.Errorf("bastion AEAD: %w", readErr)
-		}
-	}
-
-	// 处理最后不足一个块的明文尾部。
-	if len(pending) > 0 {
-		<-dones[cur]
-		copy(bufs[cur], pending)
-		var ks [BlockSize]byte
-		ctrBlock.Encrypt(ks[:], ctrBuf[:])
-		xorWords(bufs[cur][:len(pending)], bufs[cur][:len(pending)], ks[:len(pending)])
-
-		dones[cur] = make(chan struct{})
-		macCh <- macJob{ct: bufs[cur][:len(pending)], done: dones[cur]}
-
-		if _, werr := ciphertext.Write(bufs[cur][:len(pending)]); werr != nil {
-			close(macCh)
-			<-tagCh
-			return nil, fmt.Errorf("bastion AEAD: %w", werr)
-		}
-	}
-
-	close(macCh)
-	tagArr := <-tagCh
-	return tagArr[:], nil
-}
-
-// Decrypt 流式验证并解密 ciphertext||tag，返回 io.ReadCloser 读取明文。
-// io.Pipe + 双缓冲：后台 goroutine 边读边把密文发给 HMAC 和 CTR 解密，解密后写入 pipe。
-// 注意：因为 io.Reader 无法 Seek，明文会先于 tag 验证流出，调用者需检查返回的错误
-func (a *AEAD) Decrypt(nonce, aad []byte, ciphertextTag io.Reader) (io.ReadCloser, error) {
-	if len(nonce) != gcmNonceSize {
-		return nil, fmt.Errorf("bastion AEAD: nonce must be %d bytes", gcmNonceSize)
-	}
-
-	// 从 masterKey 与 nonce 派生本次操作的子密钥对
-	encKey, macKey, err := deriveAEADKeys(a.masterKey, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: %w", err)
-	}
-	// 注意：zeroize 必须在 goroutine 内部 defer，因为函数返回 pr 后
-	// goroutine 仍在使用 encKey/macKey，外层 defer 会过早清零。
-
-	pr, pw := io.Pipe()
-
-	go func() {
-		defer zeroizeBytes(encKey)
-		defer zeroizeBytes(macKey)
-
-		// HMAC goroutine：后台顺序计算 ARX-HMAC。
-		// macKey 已通过 HKDF(nonce) 隐式绑定 nonce，无需在 HMAC 输入中写入 nonce
-		type macJob struct {
-			ct   []byte
-			done chan struct{}
-		}
-		macCh := make(chan macJob, 2)
-		tagCh := make(chan [GCMTagSize]byte, 1)
-		go func() {
-			mac := NewHMAC(macKey)
-			mac.Write(aad)
-			ctLen := 0
-			for job := range macCh {
-				mac.Write(job.ct)
-				ctLen += len(job.ct)
-				close(job.done)
-			}
-			aeadWriteMACLen(mac, len(aad), ctLen)
-			tagCh <- aeadTagFromHMAC(mac.Sum())
-		}()
-
-		// 复用 4MB 缓冲池：两块密文/组合缓冲（供 HMAC 读取）与两块明文缓冲（解密输出）。
-		// 主 goroutine 把上一轮遗留的 pending 字节放到组合缓冲开头后，直接向组合缓冲
-		// 读取新密文；HMAC 读取组合缓冲中的原始密文，CTR 解密到独立的明文缓冲，从而
-		// 避免 in-place 解密覆盖 HMAC 输入，也避免与下一轮读取复用同一块缓冲产生竞态。
-		ctBufPtr1 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(ctBufPtr1)
-		ctBuf1 := *ctBufPtr1
-		ctBufPtr2 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(ctBufPtr2)
-		ctBuf2 := *ctBufPtr2
-
-		ptBufPtr1 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(ptBufPtr1)
-		ptBuf1 := *ptBufPtr1
-		ptBufPtr2 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(ptBufPtr2)
-		ptBuf2 := *ptBufPtr2
-
-		ctrBlock, err := NewCipher(encKey)
-		if err != nil {
-			close(macCh)
-			<-tagCh
-			pw.CloseWithError(fmt.Errorf("bastion AEAD: %w", err))
-			return
-		}
-		defer ctrBlock.Zeroize()
-
-		var ctrBuf [BlockSize]byte
-		copy(ctrBuf[:], nonce)
-
-		ctBufs := [2][]byte{ctBuf1, ctBuf2}
-		ptBufs := [2][]byte{ptBuf1, ptBuf2}
-		dones := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
-		close(dones[0])
-		close(dones[1])
-
-		// pending 保留末尾可能包含 tag 的字节（最多 GCMTagSize + BlockSize - 1）。
-		pending := make([]byte, 0, GCMTagSize+BlockSize)
-
-		cur := 0
-		emptyReads := 0
-		for {
-			// 等待当前组合缓冲被 HMAC 消费完（也保证上一轮不会覆盖它）。
-			<-dones[cur]
-
-			// 把 pending 移到组合缓冲开头，再读取新密文到后续空间。
-			if len(pending) > 0 {
-				copy(ctBufs[cur], pending)
-			}
-			readCap := len(ctBufs[cur]) - len(pending)
-			n, readErr := ciphertextTag.Read(ctBufs[cur][len(pending) : len(pending)+readCap])
-			if readErr != nil && readErr != io.EOF {
-				close(macCh)
-				<-tagCh
-				pw.CloseWithError(fmt.Errorf("bastion AEAD: %w", readErr))
-				return
-			}
-			if n == 0 && readErr == nil {
-				// 连续空读不是 EOF：pending 里还剩不足一块的密文时会一直空转，到上限就退出
-				emptyReads++
-				if emptyReads > maxEmptyReads {
-					close(macCh)
-					<-tagCh
-					pw.CloseWithError(fmt.Errorf("bastion AEAD: %w", io.ErrNoProgress))
-					return
-				}
-			} else {
-				emptyReads = 0
-			}
-			if n == 0 && len(pending) == 0 {
-				break
-			}
-
-			combined := ctBufs[cur][:len(pending)+n]
-			pending = pending[:0]
-
-			if len(combined) <= GCMTagSize {
-				pending = append(pending[:0], combined...)
-				cur = 1 - cur
-				if readErr == io.EOF {
-					break
-				}
-				continue
-			}
-
-			cipherLen := len(combined) - GCMTagSize
-			remaining := cipherLen % BlockSize
-			processableLen := cipherLen - remaining
-
-			dones[cur] = make(chan struct{})
-			macCh <- macJob{ct: combined[:processableLen], done: dones[cur]}
-
-			// CTR 解密：从组合缓冲（密文）解密到独立的明文缓冲。
-			// 大数据量启用多核并行，小块保持 4 块批量。
-			if processableLen > 0 {
-				if processableLen >= parallelThreshold {
-					ctrCryptParallel(ctrBlock, ptBufs[cur][:processableLen], combined[:processableLen], ctrBuf[:])
-				} else {
-					encryptBlocksBatch4(ctrBlock, ptBufs[cur][:processableLen], combined[:processableLen], ctrBuf[:])
-				}
-				blocks := processableLen / BlockSize
-				baseCtr := binary.LittleEndian.Uint64(ctrBuf[ctrCounterSize:]) + uint64(blocks)
-				binary.LittleEndian.PutUint64(ctrBuf[ctrCounterSize:], baseCtr)
-			}
-
-			// 写入 pipe。
-			if _, werr := pw.Write(ptBufs[cur][:processableLen]); werr != nil {
-				close(macCh)
-				<-tagCh
-				return
-			}
-
-			// 保留剩余字节（不足一个块 + tag）。
-			pending = append(pending[:0], combined[processableLen:]...)
-
-			cur = 1 - cur
-			if readErr == io.EOF {
-				break
-			}
-		}
-
-		if len(pending) < GCMTagSize {
-			close(macCh)
-			<-tagCh
-			pw.CloseWithError(fmt.Errorf("bastion AEAD: data too short"))
-			return
-		}
-
-		// 处理最后不足一个块的密文（finalRemaining），必须在关闭 macCh 前发给 HMAC。
-		finalRemaining := len(pending) - GCMTagSize
-		if finalRemaining > 0 {
-			done := make(chan struct{})
-			macCh <- macJob{ct: pending[:finalRemaining], done: done}
-			<-done
-
-			var ks [BlockSize]byte
-			ctrBlock.Encrypt(ks[:], ctrBuf[:])
-			xorWords(ptBufs[cur][:finalRemaining], pending[:finalRemaining], ks[:finalRemaining])
-			if _, werr := pw.Write(ptBufs[cur][:finalRemaining]); werr != nil {
-				close(macCh)
-				<-tagCh
-				return
-			}
-		}
-
-		expectedTag := pending[finalRemaining:]
-		close(macCh)
-		actualTag := <-tagCh
-
-		if subtle.ConstantTimeCompare(actualTag[:], expectedTag) != 1 {
-			pw.CloseWithError(fmt.Errorf("bastion AEAD: authentication failed"))
-			return
-		}
-		pw.Close()
-	}()
-
-	return pr, nil
-}
-
-// DecryptFromSeeker 与 Decrypt 相同但要求 ciphertextTag 可 Seek，可提前读尾部 tag 验证
-func (a *AEAD) DecryptFromSeeker(nonce, aad []byte, ciphertextTag io.ReadSeeker) (io.ReadCloser, error) {
-	if len(nonce) != gcmNonceSize {
-		return nil, fmt.Errorf("bastion AEAD: nonce must be %d bytes", gcmNonceSize)
-	}
-
-	// 从 masterKey 与 nonce 派生本次操作的子密钥对
-	encKey, macKey, err := deriveAEADKeys(a.masterKey, nonce)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: %w", err)
-	}
-	// 注意：zeroize 必须在 goroutine 内部 defer，因为函数返回 pr 后
-	// goroutine 仍在使用 encKey/macKey，外层 defer 会过早清零。
-
-	// 记录当前读取位置，调用方可能已把指针定位到密文区起始处（如文件头之后）
-	startPos, err := ciphertextTag.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: seek current: %w", err)
-	}
-	// 定位到末尾，确定密文长度并读取尾部 tag。
-	totalLen, err := ciphertextTag.Seek(0, io.SeekEnd)
-	if err != nil {
-		return nil, fmt.Errorf("bastion AEAD: seek end: %w", err)
-	}
-	if totalLen-startPos < int64(GCMTagSize) {
-		return nil, fmt.Errorf("bastion AEAD: data too short")
-	}
-	// 32 位平台 int 只有 32 位，超过上限的长度转 int 会溢出成负数导致静默跳过解密，提前拒绝
-	if remaining := totalLen - startPos; remaining > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("bastion AEAD: data too large for this platform")
-	}
-	cipherLen := int(totalLen-startPos) - GCMTagSize
-
-	if _, err := ciphertextTag.Seek(totalLen-int64(GCMTagSize), io.SeekStart); err != nil {
-		return nil, fmt.Errorf("bastion AEAD: seek tag: %w", err)
-	}
-	var expectedTag [GCMTagSize]byte
-	if _, err := io.ReadFull(ciphertextTag, expectedTag[:]); err != nil {
-		return nil, fmt.Errorf("bastion AEAD: read tag: %w", err)
-	}
-	if _, err := ciphertextTag.Seek(startPos, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("bastion AEAD: seek start: %w", err)
-	}
-
-	pr, pw := io.Pipe()
-
-	go func() {
-		defer zeroizeBytes(encKey)
-		defer zeroizeBytes(macKey)
-
-		// HMAC goroutine。
-		// macKey 已通过 HKDF(nonce) 隐式绑定 nonce，无需在 HMAC 输入中写入 nonce
-		type macJob struct {
-			ct   []byte
-			done chan struct{}
-		}
-		macCh := make(chan macJob, 2)
-		tagCh := make(chan [GCMTagSize]byte, 1)
-		go func() {
-			mac := NewHMAC(macKey)
-			mac.Write(aad)
-			ctLen := 0
-			for job := range macCh {
-				mac.Write(job.ct)
-				ctLen += len(job.ct)
-				close(job.done)
-			}
-			aeadWriteMACLen(mac, len(aad), ctLen)
-			tagCh <- aeadTagFromHMAC(mac.Sum())
-		}()
-
-		// 双缓冲槽位：每个槽位独立的 readBuf（供 HMAC 读取原始密文）与 decryptBuf
-		// （供 CTR 解密密文后写入 pipe）。通过 done 通道确保 HMAC 消费完 readBuf 后
-		// 才复用该槽位，避免数据竞争。
-		type slot struct {
-			readBuf    []byte
-			decryptBuf []byte
-			done       chan struct{}
-		}
-		readBufPtr1 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(readBufPtr1)
-		readBufPtr2 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(readBufPtr2)
-		decryptBufPtr1 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(decryptBufPtr1)
-		decryptBufPtr2 := streamBufPool.Get().(*[]byte)
-		defer streamBufPool.Put(decryptBufPtr2)
-
-		slots := [2]slot{
-			{readBuf: *readBufPtr1, decryptBuf: *decryptBufPtr1, done: make(chan struct{})},
-			{readBuf: *readBufPtr2, decryptBuf: *decryptBufPtr2, done: make(chan struct{})},
-		}
-		close(slots[0].done)
-		close(slots[1].done)
-
-		ctrBlock, err := NewCipher(encKey)
-		if err != nil {
-			close(macCh)
-			<-tagCh
-			pw.CloseWithError(fmt.Errorf("bastion AEAD: %w", err))
-			return
-		}
-		defer ctrBlock.Zeroize()
-
-		var ctrBuf [BlockSize]byte
-		copy(ctrBuf[:], nonce)
-
-		cur := 0
-		remaining := cipherLen
-		for remaining > 0 {
-			<-slots[cur].done
-
-			n := remaining
-			if n > len(slots[cur].readBuf) {
-				n = len(slots[cur].readBuf)
-			}
-			if _, err := io.ReadFull(ciphertextTag, slots[cur].readBuf[:n]); err != nil {
-				close(macCh)
-				<-tagCh
-				pw.CloseWithError(fmt.Errorf("bastion AEAD: read ct: %w", err))
-				return
-			}
-
-			slots[cur].done = make(chan struct{})
-			macCh <- macJob{ct: slots[cur].readBuf[:n], done: slots[cur].done}
-
-			fullEnd := (n / BlockSize) * BlockSize
-			if fullEnd > 0 {
-				// 大数据量启用多核并行 CTR 解密，小块保持 4 块批量；
-				// 直接从 readBuf 解密到 decryptBuf，省掉一次拷贝。
-				if fullEnd >= parallelThreshold {
-					ctrCryptParallel(ctrBlock, slots[cur].decryptBuf[:fullEnd], slots[cur].readBuf[:fullEnd], ctrBuf[:])
-				} else {
-					encryptBlocksBatch4(ctrBlock, slots[cur].decryptBuf[:fullEnd], slots[cur].readBuf[:fullEnd], ctrBuf[:])
-				}
-				blocks := fullEnd / BlockSize
-				baseCtr := binary.LittleEndian.Uint64(ctrBuf[ctrCounterSize:]) + uint64(blocks)
-				binary.LittleEndian.PutUint64(ctrBuf[ctrCounterSize:], baseCtr)
-			}
-			if fullEnd < n {
-				var ks [BlockSize]byte
-				ctrBlock.Encrypt(ks[:], ctrBuf[:])
-				tail := n - fullEnd
-				xorWords(slots[cur].decryptBuf[fullEnd:n], slots[cur].readBuf[fullEnd:n], ks[:tail])
-				baseCtr := binary.LittleEndian.Uint64(ctrBuf[ctrCounterSize:]) + 1
-				binary.LittleEndian.PutUint64(ctrBuf[ctrCounterSize:], baseCtr)
-			}
-
-			if _, werr := pw.Write(slots[cur].decryptBuf[:n]); werr != nil {
-				close(macCh)
-				<-tagCh
-				return
-			}
-
-			remaining -= n
-			cur = 1 - cur
-		}
-
-		close(macCh)
-		actualTag := <-tagCh
-
-		if subtle.ConstantTimeCompare(actualTag[:], expectedTag[:]) != 1 {
-			pw.CloseWithError(fmt.Errorf("bastion AEAD: authentication failed"))
-			return
-		}
-		pw.Close()
-	}()
-
-	return pr, nil
-}
-
 // XTS模式
-
-// XTSEncrypt Bastion-XTS 模式加密磁盘数据
-func XTSEncrypt(key, data []byte, sector uint64) ([]byte, error) {
-	key1, key2, err := splitXTSKey(key)
-	if err != nil {
-		return nil, err
-	}
-
-	block1, err := NewCipher(key1)
-	if err != nil {
-		return nil, fmt.Errorf("bastion XTS encrypt: %w", err)
-	}
-	defer block1.Zeroize()
-
-	block2, err := NewCipher(key2)
-	if err != nil {
-		return nil, fmt.Errorf("bastion XTS encrypt: %w", err)
-	}
-	defer block2.Zeroize()
-
-	if len(data) < BlockSize {
-		return nil, fmt.Errorf("bastion XTS encrypt: data too short (need at least %d bytes)", BlockSize)
-	}
-
-	return xtsProcess(block1, block2, data, sector, true), nil
-}
-
-// XTSDecrypt Bastion-XTS 模式解密磁盘数据
-func XTSDecrypt(key, data []byte, sector uint64) ([]byte, error) {
-	key1, key2, err := splitXTSKey(key)
-	if err != nil {
-		return nil, err
-	}
-
-	block1, err := NewCipher(key1)
-	if err != nil {
-		return nil, fmt.Errorf("bastion XTS decrypt: %w", err)
-	}
-	defer block1.Zeroize()
-
-	block2, err := NewCipher(key2)
-	if err != nil {
-		return nil, fmt.Errorf("bastion XTS decrypt: %w", err)
-	}
-	defer block2.Zeroize()
-
-	if len(data) < BlockSize {
-		return nil, fmt.Errorf("bastion XTS decrypt: data too short (need at least %d bytes)", BlockSize)
-	}
-
-	return xtsProcess(block1, block2, data, sector, false), nil
-}
-
-// splitXTSKey 把 64 字节密钥拆成前 32 和后 32
-func splitXTSKey(key []byte) ([]byte, []byte, error) {
-	if len(key) != 64 {
-		return nil, nil, fmt.Errorf("bastion XTS: invalid key size %d (must be 64 bytes)", len(key))
-	}
-	return key[:32], key[32:], nil
-}
 
 // xtsProcessSegment 处理一段连续完整块：按批生成 tweak，先 XOR tweak → 批量加解密 → 再 XOR tweak。
 // 批大小固定，tweak 数组在栈上复用，不再为整段数据一次性分配 tweak 数组，省掉大块内存搬运。
 // 返回处理完后下一块的 tweak（密文窃取要用）
-func xtsProcessSegment(c *BlockCipher, buf []byte, startTweak [BlockSize]byte, encrypt bool) [BlockSize]byte {
+func xtsProcessSegment(c *blockCipher, buf []byte, startTweak [blockSize]byte, encrypt bool) [blockSize]byte {
 	const batch = 64
-	n := len(buf) / BlockSize
+	n := len(buf) / blockSize
 	tweak := startTweak
-	var tweaks [batch][BlockSize]byte
+	var tweaks [batch][blockSize]byte
 
 	for off := 0; off < n; {
 		cnt := n - off
@@ -2585,33 +2088,33 @@ func xtsProcessSegment(c *BlockCipher, buf []byte, startTweak [BlockSize]byte, e
 			gfMul2_256(tweaks[i][:])
 		}
 
-		chunk := buf[off*BlockSize : (off+cnt)*BlockSize]
+		chunk := buf[off*blockSize : (off+cnt)*blockSize]
 
 		// 第一遍：block ^= tweak
 		for i := 0; i < cnt; i++ {
-			xorBytes(chunk[i*BlockSize:(i+1)*BlockSize], tweaks[i][:])
+			xorBytes(chunk[i*blockSize:(i+1)*blockSize], tweaks[i][:])
 		}
 
-		// 批量加解密（原地），amd64 平台走汇编 SIMD，不足 4 块回退单块
+		// 批量加解密（原地），amd64/arm64 平台走汇编 SIMD，不足 4 块回退单块
 		if encrypt {
 			if !encryptFromInputDispatch(c, chunk, chunk) {
 				for i := 0; i < cnt; i++ {
-					bo := i * BlockSize
-					c.Encrypt(chunk[bo:bo+BlockSize], chunk[bo:bo+BlockSize])
+					bo := i * blockSize
+					c.Encrypt(chunk[bo:bo+blockSize], chunk[bo:bo+blockSize])
 				}
 			}
 		} else {
 			if !decryptFromInputDispatch(c, chunk, chunk) {
 				for i := 0; i < cnt; i++ {
-					bo := i * BlockSize
-					c.Decrypt(chunk[bo:bo+BlockSize], chunk[bo:bo+BlockSize])
+					bo := i * blockSize
+					c.Decrypt(chunk[bo:bo+blockSize], chunk[bo:bo+blockSize])
 				}
 			}
 		}
 
 		// 第二遍：block ^= tweak
 		for i := 0; i < cnt; i++ {
-			xorBytes(chunk[i*BlockSize:(i+1)*BlockSize], tweaks[i][:])
+			xorBytes(chunk[i*blockSize:(i+1)*blockSize], tweaks[i][:])
 		}
 
 		// 推进到下一批的起始 tweak
@@ -2625,18 +2128,18 @@ func xtsProcessSegment(c *BlockCipher, buf []byte, startTweak [BlockSize]byte, e
 // xtsProcessFullBlocksParallel 多核并行处理 XTS 完整块。
 // 主线程先把 tweak 顺序推进到各 worker 的分片起点（tweak 递推有顺序依赖，不能各 worker 各推一遍），
 // worker 只在分片内按批就地推进；返回 buf 处理完后下一块的 tweak
-func xtsProcessFullBlocksParallel(c *BlockCipher, buf []byte, startTweak [BlockSize]byte, encrypt bool) [BlockSize]byte {
+func xtsProcessFullBlocksParallel(c *blockCipher, buf []byte, startTweak [blockSize]byte, encrypt bool) [blockSize]byte {
 	n := len(buf)
 	workers := getOptimalWorkerCount(n)
 	if workers <= 1 {
 		return xtsProcessSegment(c, buf, startTweak, encrypt)
 	}
 
-	blocks := n / BlockSize
+	blocks := n / blockSize
 	blocksPerWorker := (blocks + workers - 1) / workers
 
 	// 分片起点 tweak：主线程顺序推进一次拿到，顺带把尾部（下一块）tweak 推到 buf 之后
-	starts := make([][BlockSize]byte, workers)
+	starts := make([][blockSize]byte, workers)
 	next := startTweak
 	k := 0
 	for w := 0; w < workers; w++ {
@@ -2664,10 +2167,10 @@ func xtsProcessFullBlocksParallel(c *BlockCipher, buf []byte, startTweak [BlockS
 			continue
 		}
 
-		go func(startIdx, endIdx int, startTweak [BlockSize]byte) {
+		go func(startIdx, endIdx int, startTweak [blockSize]byte) {
 			defer wg.Done()
-			startOff := startIdx * BlockSize
-			endOff := endIdx * BlockSize
+			startOff := startIdx * blockSize
+			endOff := endIdx * blockSize
 			xtsProcessSegment(c, buf[startOff:endOff], startTweak, encrypt)
 		}(startBlock, endBlock, starts[w])
 	}
@@ -2676,17 +2179,22 @@ func xtsProcessFullBlocksParallel(c *BlockCipher, buf []byte, startTweak [BlockS
 	return next
 }
 
-func xtsProcess(block1, block2 *BlockCipher, data []byte, sector uint64, encrypt bool) []byte {
-	n := len(data)
-	result := make([]byte, n)
-	copy(result, data)
+// xtsProcessInto 把 XTS 处理结果写入调用者的 dst（容量需不小于 src），复用缓冲避免每次分配输出。
+// src 不足一块时不处理并返回 false，与一次性接口的最小块约定对应
+func xtsProcessInto(block1, block2 *blockCipher, dst, src []byte, sector uint64, encrypt bool) bool {
+	n := len(src)
+	if n < blockSize || len(dst) < n {
+		return false
+	}
+	result := dst[:n]
+	copy(result, src)
 
 	var tweak [32]byte
 	binary.LittleEndian.PutUint64(tweak[24:], sector)
 	block2.Encrypt(tweak[:], tweak[:])
 
-	fullBlocks := n / BlockSize
-	partial := n % BlockSize
+	fullBlocks := n / blockSize
+	partial := n % blockSize
 
 	processBlocks := fullBlocks
 	if partial > 0 {
@@ -2694,8 +2202,9 @@ func xtsProcess(block1, block2 *BlockCipher, data []byte, sector uint64, encrypt
 	}
 
 	if processBlocks > 0 {
-		// 完整块部分：按批就地推进 tweak，大数据量多核并行；返回下一块的 tweak 供密文窃取使用
-		fullBytes := processBlocks * BlockSize
+		// 完整块部分：按批就地推进 tweak（不再为整段数据预分配 tweak 数组），
+		// 大数据量多核并行，小数据量串行；返回下一块的 tweak 供密文窃取使用
+		fullBytes := processBlocks * blockSize
 		if fullBytes >= parallelThreshold {
 			tweak = xtsProcessFullBlocksParallel(block1, result[:fullBytes], tweak, encrypt)
 		} else {
@@ -2704,8 +2213,8 @@ func xtsProcess(block1, block2 *BlockCipher, data []byte, sector uint64, encrypt
 	}
 
 	if partial > 0 && fullBlocks >= 1 {
-		prevOff := (fullBlocks - 1) * BlockSize
-		lastOff := fullBlocks * BlockSize
+		prevOff := (fullBlocks - 1) * blockSize
+		lastOff := fullBlocks * blockSize
 
 		if encrypt {
 			xtsCiphertextStealingEncrypt(block1, result, prevOff, lastOff, partial, tweak[:])
@@ -2714,14 +2223,14 @@ func xtsProcess(block1, block2 *BlockCipher, data []byte, sector uint64, encrypt
 		}
 	}
 
-	return result
+	return true
 }
 
-func xtsCiphertextStealingEncrypt(block *BlockCipher, data []byte, prevOff, lastOff int, m int, tweak []byte) {
+func xtsCiphertextStealingEncrypt(block *blockCipher, data []byte, prevOff, lastOff int, m int, tweak []byte) {
 	// 栈上定长数组，避免每次堆分配
-	var Ppartial, Pprev, CC, PP [BlockSize]byte
+	var Ppartial, Pprev, CC, PP [blockSize]byte
 	copy(Ppartial[:m], data[lastOff:lastOff+m])
-	copy(Pprev[:], data[prevOff:prevOff+BlockSize])
+	copy(Pprev[:], data[prevOff:prevOff+blockSize])
 
 	CC = Pprev
 	xorBytes(CC[:], tweak)
@@ -2730,8 +2239,8 @@ func xtsCiphertextStealingEncrypt(block *BlockCipher, data []byte, prevOff, last
 
 	copy(data[lastOff:lastOff+m], CC[:m])
 
-	copy(PP[:BlockSize-m], CC[m:BlockSize])
-	copy(PP[BlockSize-m:], Ppartial[:m])
+	copy(PP[:blockSize-m], CC[m:blockSize])
+	copy(PP[blockSize-m:], Ppartial[:m])
 
 	gfMul2_256(tweak)
 
@@ -2739,32 +2248,32 @@ func xtsCiphertextStealingEncrypt(block *BlockCipher, data []byte, prevOff, last
 	block.Encrypt(PP[:], PP[:])
 	xorBytes(PP[:], tweak)
 
-	copy(data[prevOff:prevOff+BlockSize], PP[:])
+	copy(data[prevOff:prevOff+blockSize], PP[:])
 }
 
-func xtsCiphertextStealingDecrypt(block *BlockCipher, data []byte, prevOff, lastOff int, m int, tweak []byte) {
+func xtsCiphertextStealingDecrypt(block *blockCipher, data []byte, prevOff, lastOff int, m int, tweak []byte) {
 	// 栈上定长数组，避免每次堆分配
-	var Cpartial, tweakN1, PP, CC [BlockSize]byte
+	var Cpartial, tweakN1, PP, CC [blockSize]byte
 	copy(Cpartial[:m], data[lastOff:lastOff+m])
 
 	copy(tweakN1[:], tweak)
 	gfMul2_256(tweakN1[:])
 
-	copy(PP[:], data[prevOff:prevOff+BlockSize])
+	copy(PP[:], data[prevOff:prevOff+blockSize])
 	xorBytes(PP[:], tweakN1[:])
 	block.Decrypt(PP[:], PP[:])
 	xorBytes(PP[:], tweakN1[:])
 
-	copy(data[lastOff:lastOff+m], PP[BlockSize-m:BlockSize])
+	copy(data[lastOff:lastOff+m], PP[blockSize-m:blockSize])
 
 	copy(CC[:m], Cpartial[:m])
-	copy(CC[m:], PP[:BlockSize-m])
+	copy(CC[m:], PP[:blockSize-m])
 
 	xorBytes(CC[:], tweak)
 	block.Decrypt(CC[:], CC[:])
 	xorBytes(CC[:], tweak)
 
-	copy(data[prevOff:prevOff+BlockSize], CC[:])
+	copy(data[prevOff:prevOff+blockSize], CC[:])
 }
 
 // gfMul2_256 在 GF(2^256) 中乘以 α = 2
@@ -2797,6 +2306,11 @@ func gfMul2_256(x []byte) {
 // xorBytes dst 逐 64 位异或 src（对齐批量加速）
 // 切片首地址非 8 字节对齐时退回逐字节：转 *uint64 在对齐要求严格的架构上会 panic
 func xorBytes(dst, src []byte) {
+	// 下面按 dst 长度做 8 字节批量读，src 更短时 unsafe.Slice 会越过 src 末尾
+	if len(src) < len(dst) {
+		panic("bastion: xor source is shorter than destination")
+	}
+	// 64位批量异或
 	n := len(dst) & ^7 // 向下取整到8的倍数
 	if n > 0 && (uintptr(unsafe.Pointer(&dst[0]))|uintptr(unsafe.Pointer(&src[0])))&7 != 0 {
 		n = 0
@@ -2817,6 +2331,10 @@ func xorBytes(dst, src []byte) {
 // xorWords 批量异或 dst ^= src ^ key，CTR 流用
 // 任一切片首地址非 8 字节对齐时退回逐字节，理由同 xorBytes
 func xorWords(dst, src, key []byte) {
+	// 下面按 dst 长度做 8 字节批量读，src/key 更短时 unsafe.Slice 会越过末尾
+	if len(src) < len(dst) || len(key) < len(dst) {
+		panic("bastion: xor source or key is shorter than destination")
+	}
 	n := len(dst) & ^7
 	if n > 0 && (uintptr(unsafe.Pointer(&dst[0]))|uintptr(unsafe.Pointer(&src[0]))|uintptr(unsafe.Pointer(&key[0])))&7 != 0 {
 		n = 0
@@ -2834,27 +2352,52 @@ func xorWords(dst, src, key []byte) {
 	}
 }
 
-// ARX哈希
+// 哈希
 
-// arxInitialState ARX Hash 的固定初始 IV，SHA-256 风格素数平方根小数部分，小端序 8 个 uint32
-var arxInitialState = [8]uint32{
-	0x6a09e667, 0xbb67ae85,
-	0x3c6ef372, 0xa54ff53a,
-	0x510e527f, 0x9b05688c,
-	0x1f83d9ab, 0x5be0cd19,
+// 树形哈希：1 KiB chunk 内部顺序压缩，chunk 之间用 8 链 SIMD 并行（无 AVX2 时按
+// 两个 4 链半区或标量），最后二进制树合并
+const (
+	hashChunkSize    = 1024
+	hashGroupChunks  = 8
+	hashGroupSize    = hashChunkSize * hashGroupChunks
+	hashTreeMaxDepth = 64
+)
+
+// 三个域分离 IV：基础 IV 分别异或 chunk/parent/root 固定常数
+var hashIVChunk = [8]uint32{
+	0xF43E9FDE, 0xC42DD290, 0xCFF23312, 0xF9A23D0E,
+	0x4A8967EC, 0x579B45DD, 0x9A6813C0, 0x9952632C,
+}
+var hashIVParent = [8]uint32{
+	0x4E368CEF, 0x3EC4A656, 0x2F77795C, 0xA63F867E,
+	0xF5076A5D, 0xB29A595C, 0x17AD2333, 0xB7AEA190,
+}
+var hashIVRoot = [8]uint32{
+	0x2F21C781, 0x83B7BDF2, 0x823A95BD, 0x91A6F956,
+	0x91A27BC8, 0x52793851, 0x20070C1E, 0xEEA7C40E,
 }
 
-// Hash Bastion ARX 哈希，纯 ARX 复用 G_Mix + ShiftRows，固定 16 轮，无 S 盒无密钥扩展
-type Hash struct {
-	state  [8]uint32
-	buf    [hashBlockSize]byte
-	bufLen int
-	total  uint64
+type hashNode struct {
+	cv    [8]uint32
+	start uint64
+	count uint64
 }
 
-// NewHash 创建 ARX 哈希
-func NewHash() *Hash {
-	h := &Hash{}
+// Hash 树形哈希，缓冲区装 4 个 chunk，栈保存已完成的子树
+type hashState struct {
+	buf        [hashGroupSize]byte
+	bufLen     int
+	totalBytes uint64
+	chunkIndex uint64
+	stack      [hashTreeMaxDepth]hashNode
+	stackLen   int
+	// groups 复用的攒组列表，避免每次 Write 重新分配
+	groups [][]byte
+}
+
+// newHash 创建哈希
+func newHash() *hashState {
+	h := &hashState{}
 	h.Reset()
 	return h
 }
@@ -2866,224 +2409,583 @@ func loadBlockWordsLE(dst *[8]uint32, src []byte) {
 	}
 }
 
-func (h *Hash) Reset() {
-	h.state = arxInitialState
+func (h *hashState) Reset() {
 	h.bufLen = 0
-	h.total = 0
+	h.totalBytes = 0
+	h.chunkIndex = 0
+	h.stackLen = 0
 }
 
-func (h *Hash) Write(data []byte) (int, error) {
-	n := len(data)
-	h.total += uint64(n)
+func hashCvToBytes(cv *[8]uint32, out *[32]byte) {
+	for i := 0; i < 8; i++ {
+		binary.LittleEndian.PutUint32(out[i*4:], cv[i])
+	}
+}
 
-	if h.bufLen > 0 {
-		copied := copy(h.buf[h.bufLen:], data)
-		h.bufLen += copied
-		data = data[copied:]
+// hashChunkCV 一个 chunk 的链值：chunk 索引和字节长度异或进 chunk IV
+// 按 64 字节块顺序压缩，尾块补零；长度已经绑进 chunk IV
+func hashChunkCV(data []byte, length int, index uint64, out *[8]uint32) {
+	st := hashIVChunk
+	st[0] ^= uint32(index)
+	st[1] ^= uint32(index >> 32)
+	st[2] ^= uint32(length)
+	st[3] ^= uint32(uint64(length) >> 32)
 
-		if h.bufLen < hashBlockSize {
-			return n, nil
+	if length == 0 {
+		var zero [64]byte
+		bastionARXCompress(&st, zero[:], true)
+		*out = st
+		return
+	}
+
+	blocks := (length + 63) / 64
+	for b := 0; b < blocks; b++ {
+		off := b * 64
+		last := b+1 == blocks
+		if off+64 <= length {
+			bastionARXCompress(&st, data[off:off+64], last)
+		} else {
+			// 尾块不足 64 字节的部分补零，真实长度已绑进 chunk IV
+			var tail [64]byte
+			copy(tail[:], data[off:length])
+			bastionARXCompress(&st, tail[:], last)
 		}
-		h.compress(h.buf[:])
-		h.bufLen = 0
+	}
+	*out = st
+}
+
+// hashChunkCV4x 4 个完整 chunk 并行算链值，复用 4 链 SIMD 压缩；
+// data 覆盖连续 4 个 chunk（4 KiB）
+func hashChunkCV4x(data []byte, firstIndex uint64) [4][8]uint32 {
+	var states [8][4]uint32
+	for i := 0; i < 8; i++ {
+		for lane := 0; lane < 4; lane++ {
+			states[i][lane] = hashIVChunk[i]
+		}
+	}
+	// chunk 索引和长度异或进各自链的 chunk IV
+	for lane := 0; lane < 4; lane++ {
+		index := firstIndex + uint64(lane)
+		states[0][lane] ^= uint32(index)
+		states[1][lane] ^= uint32(index >> 32)
+		states[2][lane] ^= uint32(hashChunkSize)
 	}
 
-	for len(data) >= hashBlockSize {
-		h.compress(data[:hashBlockSize])
-		data = data[hashBlockSize:]
+	// 4 条链的白化字都只依赖消息块，下一块提前算，4 路乘法链与当前块压缩错开；
+	// 双缓冲按奇偶下标轮换，免去每块整体复制白化字
+	var blocks [4][64]byte
+	var wBufLo, wBufHi [2][hashKeyWords][4]uint32
+	cur := 0
+	for lane := 0; lane < 4; lane++ {
+		copy(blocks[lane][:], data[lane*hashChunkSize:lane*hashChunkSize+64])
+	}
+	hashKeyMap4x(&blocks, 0, &wBufLo[cur])
+	hashKeyMap4x(&blocks, 32, &wBufHi[cur])
+
+	for b := 0; b < hashChunkSize/64; b++ {
+		last := b == hashChunkSize/64-1
+		if !last {
+			for lane := 0; lane < 4; lane++ {
+				off := lane*hashChunkSize + (b+1)*64
+				copy(blocks[lane][:], data[off:off+64])
+			}
+			hashKeyMap4x(&blocks, 0, &wBufLo[cur^1])
+			hashKeyMap4x(&blocks, 32, &wBufHi[cur^1])
+		}
+		hashCompress4xPre(&states, &wBufLo[cur], &wBufHi[cur], last)
+		if !last {
+			cur ^= 1
+		}
 	}
 
+	var cvs [4][8]uint32
+	for lane := 0; lane < 4; lane++ {
+		for i := 0; i < 8; i++ {
+			cvs[lane][i] = states[i][lane]
+		}
+	}
+	return cvs
+}
+
+// hashChunkCV8x 8 个完整 chunk 并行算链值：AVX2 走 8 链压缩，其余平台按两个 4 链半区（无 SIMD 走标量）
+// data 覆盖连续 8 个 chunk（8 KiB）
+func hashChunkCV8x(data []byte, firstIndex uint64) [8][8]uint32 {
+	var cvs [8][8]uint32
+	if hashCompress8xAvailable() {
+		// 状态按 [字][链] 布局，chunk 索引和长度异或进各自链的 chunk IV
+		var stW [hashKeyWords][8]uint32
+		var wBufLo, wBufHi [2][hashKeyWords][8]uint32
+		cur := 0
+		for i := 0; i < 8; i++ {
+			for lane := 0; lane < 8; lane++ {
+				stW[i][lane] = hashIVChunk[i]
+			}
+		}
+		for lane := 0; lane < 8; lane++ {
+			index := firstIndex + uint64(lane)
+			stW[0][lane] ^= uint32(index)
+			stW[1][lane] ^= uint32(index >> 32)
+			stW[2][lane] ^= uint32(hashChunkSize)
+		}
+
+		// 8 条链的两半白化字只依赖消息块，下一块提前算，与当前块的压缩错开；
+		// 双缓冲按奇偶下标轮换，免去每块整体复制白化字
+		hashKeyMap8xDisp(data, 0, &wBufLo[cur])
+		hashKeyMap8xDisp(data, 32, &wBufHi[cur])
+		for b := 0; b < hashChunkSize/64; b++ {
+			last := b == hashChunkSize/64-1
+			if !last {
+				hashKeyMap8xDisp(data, (b+1)*64, &wBufLo[cur^1])
+				hashKeyMap8xDisp(data, (b+1)*64+32, &wBufHi[cur^1])
+			}
+			hashCompress8xSIMD(&stW, &wBufLo[cur], &wBufHi[cur], last)
+			if !last {
+				cur ^= 1
+			}
+		}
+		for lane := 0; lane < 8; lane++ {
+			for i := 0; i < 8; i++ {
+				cvs[lane][i] = stW[i][lane]
+			}
+		}
+		return cvs
+	}
+
+	// 无 AVX2：两个 4 链半区
+	half := hashChunkCV4x(data[:4*hashChunkSize], firstIndex)
+	copy(cvs[:4], half[:])
+	half = hashChunkCV4x(data[4*hashChunkSize:], firstIndex+4)
+	copy(cvs[4:], half[:])
+	return cvs
+}
+
+// hashParentCV 父节点：左右链值拼成一个 64 字节块做域分离压缩，
+// 子树起点/块数异或进 parent IV
+func hashParentCV(left, right *[8]uint32, start, count uint64, out *[8]uint32) {
+	st := hashIVParent
+	st[0] ^= uint32(start)
+	st[1] ^= uint32(start >> 32)
+	st[2] ^= uint32(count)
+	st[3] ^= uint32(count >> 32)
+
+	var block [64]byte
+	hashCvToBytes(left, (*[32]byte)(block[:32]))
+	hashCvToBytes(right, (*[32]byte)(block[32:]))
+	bastionARXCompress(&st, block[:], true)
+	*out = st
+}
+
+// hashParentCV4x 4 对父节点批量合并：每对的左右链值拼成一个 64 字节块，
+// 4 条链同拍压缩，对与对之间相互独立
+func hashParentCV4x(lefts, rights *[4][8]uint32, firstStart, count uint64) [4][8]uint32 {
+	var states [8][4]uint32
+	for i := 0; i < 4; i++ {
+		start := firstStart + uint64(2*i)
+		for w := 0; w < 8; w++ {
+			states[w][i] = hashIVParent[w]
+		}
+		states[0][i] ^= uint32(start)
+		states[1][i] ^= uint32(start >> 32)
+		states[2][i] ^= uint32(count)
+		states[3][i] ^= uint32(count >> 32)
+	}
+
+	var blocks [4][64]byte
+	for i := 0; i < 4; i++ {
+		hashCvToBytes(&lefts[i], (*[32]byte)(blocks[i][:32]))
+		hashCvToBytes(&rights[i], (*[32]byte)(blocks[i][32:]))
+	}
+
+	hashCompress4x(&states, &blocks, true)
+
+	var out [4][8]uint32
+	for i := 0; i < 4; i++ {
+		for w := 0; w < 8; w++ {
+			out[i][w] = states[w][i]
+		}
+	}
+	return out
+}
+
+// pushCV 压入一个 chunk 链值，凑满同高度的两棵子树就合并
+func (h *hashState) pushCV(cv *[8]uint32, start uint64) {
+	h.stack[h.stackLen] = hashNode{cv: *cv, start: start, count: 1}
+	h.stackLen++
+	for h.stackLen >= 2 {
+		left := &h.stack[h.stackLen-2]
+		right := &h.stack[h.stackLen-1]
+		if left.count != right.count {
+			break
+		}
+		var parent [8]uint32
+		hashParentCV(&left.cv, &right.cv, left.start, left.count+right.count, &parent)
+		left.cv = parent
+		left.count += right.count
+		h.stackLen--
+	}
+}
+
+// treeRoot 从栈顶向右折叠成根，再做根域分离
+func (h *hashState) treeRoot(out *[32]byte) {
+	root := h.stack[h.stackLen-1]
+	h.stackLen--
+	for h.stackLen > 0 {
+		left := h.stack[h.stackLen-1]
+		h.stackLen--
+		var parent [8]uint32
+		hashParentCV(&left.cv, &root.cv, left.start, left.count+root.count, &parent)
+		root.cv = parent
+		root.count += left.count
+		root.start = left.start
+	}
+
+	// 从栈顶向右折叠成根，再做根域分离（chunk 总数和总字节数异或进 root IV）
+	st := hashIVRoot
+	st[0] ^= uint32(h.chunkIndex)
+	st[1] ^= uint32(h.chunkIndex >> 32)
+	st[2] ^= uint32(h.totalBytes)
+	st[3] ^= uint32(h.totalBytes >> 32)
+
+	// 根块 = 根链值 32 字节 + 32 字节零；零半的白化字是固定常量
+	var rootBlock [64]byte
+	hashCvToBytes(&root.cv, (*[32]byte)(rootBlock[:32]))
+	bastionARXCompress(&st, rootBlock[:], true)
+	hashCvToBytes(&st, out)
+}
+
+// hashMinGroupsForParallel 哈希并行批次达到这么多组（即这么多个 4KiB）才值得
+// 跨 goroutine 分发，小批次同步开销超过收益，直接在当前 goroutine 算完
+const hashMinGroupsForParallel = 16
+
+func (h *hashState) Write(data []byte) (int, error) {
+	n := len(data)
+	h.totalBytes += uint64(n)
+
+	// 缓冲区有残留先补成一组；之后 data 的对齐部分直接按组切片引用，
+	// 零拷贝攒组，只有尾部不满一组才进缓冲区
+	groups := h.groups[:0]
+	if h.bufLen > 0 {
+		take := hashGroupSize - h.bufLen
+		if take > len(data) {
+			take = len(data)
+		}
+		copy(h.buf[h.bufLen:], data[:take])
+		h.bufLen += take
+		data = data[take:]
+		if h.bufLen == hashGroupSize {
+			// 缓冲区拼满一组立即吸收：后续尾部还要复用 h.buf，
+			// 组列表里若还引用 h.buf 会被覆写污染
+			h.absorbSlice(h.buf[:])
+			h.bufLen = 0
+		}
+	}
+
+	// 对齐部分逐组直接引用 data，不经过缓冲区
+	for len(data) >= hashGroupSize {
+		groups = append(groups, data[:hashGroupSize])
+		data = data[hashGroupSize:]
+		// 单次 Write 攒组上限：超过就先吸收，防止大块输入时组列表无限涨
+		if len(groups) >= hashMinGroupsForParallel*hashGroupChunks {
+			h.absorbGroupsParallel(groups)
+			// 先清掉这一批的切片引用再复用底层数组，否则实例会一直持有已经处理完的输入缓冲
+			for i := range groups {
+				groups[i] = nil
+			}
+			groups = groups[:0]
+		}
+	}
+
+	// 尾部零头进缓冲区；data 已耗尽且缓冲区有残留时保持原样不动
 	if len(data) > 0 {
-		h.bufLen = copy(h.buf[:], data)
+		copy(h.buf[:], data[:])
+		h.bufLen = len(data)
 	}
 
+	if len(groups) >= hashMinGroupsForParallel {
+		h.absorbGroupsParallel(groups)
+	} else {
+		for i := range groups {
+			h.absorbSlice(groups[i])
+		}
+	}
+	// 清掉攒组表里的切片引用，避免实例长期持有上一次 Write 的大缓冲
+	for i := range groups {
+		groups[i] = nil
+	}
+	h.groups = groups[:0]
 	return n, nil
 }
 
-func (h *Hash) compress(block []byte) {
-	bastionARXCompress(&h.state, block, false)
+// absorbSlice 吸收一组 8 个完整 chunk：8 链并行算链值，栈顶子树块数足够时
+// 组内批量配对合并，否则退回逐 chunk 压栈（两种节奏都与逐 chunk 参考一致）
+func (h *hashState) absorbSlice(data []byte) {
+	cvs := hashChunkCV8x(data, h.chunkIndex)
+	h.pushGroupCVs(&cvs)
+	h.chunkIndex += hashGroupChunks
 }
 
-func (h *Hash) Sum() [hashSize]byte {
-	state := h.state
-
-	dataLen := h.bufLen
-	padNeed := hashBlockSize - dataLen%hashBlockSize
-	if padNeed < 9 {
-		padNeed += hashBlockSize
-	}
-
-	var padded [hashBlockSize * 2]byte
-	copy(padded[:], h.buf[:dataLen])
-	padded[dataLen] = 0x80
-	binary.LittleEndian.PutUint64(padded[dataLen+padNeed-8:], h.total*8)
-
-	totalBlockBytes := dataLen + padNeed
-	for i := 0; i < totalBlockBytes; i += hashBlockSize {
-		// 最后一个填充块带封口标志，标记这是消息末尾
-		last := i+hashBlockSize >= totalBlockBytes
-		bastionARXCompress(&state, padded[i:i+hashBlockSize], last)
-	}
-
-	var result [hashSize]byte
-	for i := 0; i < 8; i++ {
-		binary.LittleEndian.PutUint32(result[i*4:], state[i])
-	}
-	return result
-}
-
-func (h *Hash) Size() int { return hashSize }
-
-func (h *Hash) BlockSize() int { return hashBlockSize }
-
-// XOF 用当前哈希状态为密钥，CTR 模式加密零块生成可扩展输出
-func (h *Hash) XOF(output []byte) []byte {
-	if len(output) == 0 {
-		return output
-	}
-
-	// 使用当前哈希状态（完整计算带填充的摘要）作为密钥
-	state := h.Sum()
-
-	block, err := NewCipher(state[:])
-	if err != nil {
-		// 如果出错，返回零值（函数签名不允许返回error，安全降级）
-		for i := range output {
-			output[i] = 0
+// pushGroupCVs 压入一组 chunk 链值：栈顶子树块数不小于组块数时，组内 4 对同高度链值批量合并成父节点再压栈
+// 栈顶块数更小时逐 chunk 的贪婪配对会抢在组内配对之前发生，退回逐 chunk 压栈保持树形状一致
+func (h *hashState) pushGroupCVs(cvs *[8][8]uint32) {
+	firstStart := h.chunkIndex
+	if h.stackLen > 0 && h.stack[h.stackLen-1].count < hashGroupChunks {
+		for lane := 0; lane < 8; lane++ {
+			h.pushCV(&cvs[lane], firstStart+uint64(lane))
 		}
-		return output
+		return
 	}
-	defer block.Zeroize()
-
-	// 分块生成密钥流，避免一次性分配与 output 等大的零切片
-	stream := NewCTR(block, make([]byte, NonceSize))
-	// 使用栈上固定零块作为 CTR 输入（CTR 对零加密 = 密钥流）
-	var zeroBlock [BlockSize]byte // Go 自动初始化为零
-
-	written := 0
-	for written < len(output) {
-		end := written + BlockSize
-		if end > len(output) {
-			end = len(output)
-		}
-		stream.XORKeyStream(output[written:end], zeroBlock[:end-written])
-		written = end
+	var lefts, rights [4][8]uint32
+	for i := 0; i < 4; i++ {
+		lefts[i] = cvs[2*i]
+		rights[i] = cvs[2*i+1]
 	}
-	return output
+	parents := hashParentCV4x(&lefts, &rights, firstStart, 2)
+	for i := 0; i < 4; i++ {
+		h.pushNode(hashNode{cv: parents[i], start: firstStart + uint64(2*i), count: 2})
+	}
 }
 
-// Sum 一次性计算哈希
-func Sum(data []byte) [hashSize]byte {
-	h := NewHash()
+// pushGroupCVs4 压入 4 个 chunk 链值：栈顶子树块数不小于 4 时 2 对批量合并（批量函数只用前 2 条链），
+// 否则逐 chunk 压栈，供缓冲区余量（不足一组）的尾部批量化
+func (h *hashState) pushGroupCVs4(cvs *[4][8]uint32) {
+	firstStart := h.chunkIndex
+	if h.stackLen > 0 && h.stack[h.stackLen-1].count < 4 {
+		for lane := 0; lane < 4; lane++ {
+			h.pushCV(&cvs[lane], firstStart+uint64(lane))
+		}
+		return
+	}
+	lefts := [4][8]uint32{cvs[0], cvs[2], cvs[0], cvs[0]}
+	rights := [4][8]uint32{cvs[1], cvs[3], cvs[0], cvs[0]}
+	parents := hashParentCV4x(&lefts, &rights, firstStart, 2)
+	for i := 0; i < 2; i++ {
+		h.pushNode(hashNode{cv: parents[i], start: firstStart + uint64(2*i), count: 2})
+	}
+}
+
+// absorbGroupsParallel 并行处理 chunkIndex 起连续组的组序列，每个并行段必须覆盖 2 的幂个组（约束见 maxGpw）
+// 长度为 2 的幂的段在 worker 本地折叠成单个满树根后按段顺序 push，树形状与逐 chunk 串行一致，余数组走串行
+func (h *hashState) absorbGroupsParallel(groups [][]byte) {
+	if len(groups) == 0 {
+		return
+	}
+	baseIndex := h.chunkIndex
+
+	// 段长（gpw 组 × 每组 chunk 数）必须不超过栈顶子树块数，否则逐 chunk 压栈会在段中途与栈顶合并，
+	// 段根本地折叠无法等价替换这种合并节奏；栈顶块数不足一组时整批退回串行
+	topCount := ^uint64(0) // 空栈视为无约束
+	if h.stackLen > 0 {
+		topCount = h.stack[h.stackLen-1].count
+	}
+	maxGpw := topCount / hashGroupChunks
+	if maxGpw == 0 {
+		for g := 0; g < len(groups); g++ {
+			h.absorbSlice(groups[g])
+		}
+		return
+	}
+
+	spawned := getOptimalWorkerCount(len(groups) * hashGroupSize)
+	gpw := 1
+	for gpw*2 <= len(groups) && len(groups)/gpw > spawned && uint64(gpw*2) <= maxGpw {
+		gpw *= 2
+	}
+	fullGroups := len(groups) / gpw * gpw
+
+	if fullGroups > 0 {
+		segments := fullGroups / gpw
+		roots := make([]hashNode, segments)
+		var wg sync.WaitGroup
+		wg.Add(segments)
+		for s := 0; s < segments; s++ {
+			go func(s int) {
+				defer wg.Done()
+				first := s * gpw
+				// 轻量本地栈：只折叠本段的 chunk，不开完整 Hash 状态
+				var localStack [hashTreeMaxDepth]hashNode
+				localLen := 0
+				localIndex := baseIndex + uint64(first)*hashGroupChunks
+				for g := first; g < first+gpw; g++ {
+					cvs := hashChunkCV8x(groups[g], localIndex)
+					for lane := 0; lane < 8; lane++ {
+						// 与 Hash.pushCV 相同的树折叠，只是操作本地栈
+						localStack[localLen] = hashNode{cv: cvs[lane], start: localIndex + uint64(lane), count: 1}
+						localLen++
+						for localLen >= 2 {
+							left := &localStack[localLen-2]
+							right := &localStack[localLen-1]
+							if left.count != right.count {
+								break
+							}
+							var parent [8]uint32
+							hashParentCV(&left.cv, &right.cv, left.start, left.count+right.count, &parent)
+							left.cv = parent
+							left.count += right.count
+							localLen--
+						}
+					}
+					localIndex += hashGroupChunks
+				}
+				roots[s] = localStack[0]
+			}(s)
+		}
+		wg.Wait()
+
+		for i := range roots {
+			h.pushNode(roots[i])
+		}
+		h.chunkIndex = baseIndex + uint64(fullGroups)*hashGroupChunks
+	}
+
+	// 余数组走原串行路径
+	for g := fullGroups; g < len(groups); g++ {
+		h.absorbSlice(groups[g])
+	}
+}
+
+// pushNode 压入一个已完成子树节点，凑满同高度的两棵子树就合并
+func (h *hashState) pushNode(node hashNode) {
+	h.stack[h.stackLen] = node
+	h.stackLen++
+	for h.stackLen >= 2 {
+		left := &h.stack[h.stackLen-2]
+		right := &h.stack[h.stackLen-1]
+		if left.count != right.count {
+			break
+		}
+		var parent [8]uint32
+		hashParentCV(&left.cv, &right.cv, left.start, left.count+right.count, &parent)
+		left.cv = parent
+		left.count += right.count
+		h.stackLen--
+	}
+}
+
+// sumDigest 算最终摘要：处理缓冲区剩余 chunk，折叠树，输出 32 字节
+func (h *hashState) sumDigest() [hashSize]byte {
+	c := *h
+
+	// 缓冲区里的完整 chunk 每 4 个一批并行算链值（不足一组最多 7 个，余 1-3 个串行），
+	// 短输入整体落在缓冲区时这条路径就是主热点
+	off := 0
+	for c.bufLen-off >= 4*hashChunkSize {
+		cvs := hashChunkCV4x(c.buf[off:off+4*hashChunkSize], c.chunkIndex)
+		c.pushGroupCVs4(&cvs)
+		c.chunkIndex += 4
+		off += 4 * hashChunkSize
+	}
+
+	for c.bufLen-off >= hashChunkSize {
+		var cv [8]uint32
+		hashChunkCV(c.buf[off:off+hashChunkSize], hashChunkSize, c.chunkIndex, &cv)
+		c.pushCV(&cv, c.chunkIndex)
+		c.chunkIndex++
+		off += hashChunkSize
+	}
+
+	if off < c.bufLen {
+		var cv [8]uint32
+		hashChunkCV(c.buf[off:c.bufLen], c.bufLen-off, c.chunkIndex, &cv)
+		c.pushCV(&cv, c.chunkIndex)
+		c.chunkIndex++
+	} else if c.chunkIndex == 0 {
+		// 空输入也占一个长度 0 的 chunk
+		var cv [8]uint32
+		hashChunkCV(nil, 0, 0, &cv)
+		c.pushCV(&cv, 0)
+		c.chunkIndex = 1
+	}
+
+	var out [hashSize]byte
+	c.treeRoot(&out)
+	return out
+}
+
+// sumDigest 一次性计算哈希
+func sumDigest(data []byte) [hashSize]byte {
+	h := newHash()
 	h.Write(data)
-	return h.Sum()
+	return h.sumDigest()
 }
 
 // HMAC消息认证码
 
-// HMAC Bastion HMAC，inner/outer 两把 Hash 初始状态分别由 (key xor ipad/opad) 异或得到
-type HMAC struct {
-	inner *Hash
-	outer *Hash
-	key   [hmacBlockSize]byte // 原始密钥（用于 Reset 时重新派生）
+// HMAC 标准 RFC 2104 构造，inner/outer 两把 Hash 各自写入 ipad/opad 块
+type hmacState struct {
+	inner *hashState
+	outer *hashState
+	ipad  [hmacBlockSize]byte
+	opad  [hmacBlockSize]byte
 }
 
-// NewHMAC 创建 HMAC
-func NewHMAC(key []byte) *HMAC {
+// newHMAC 创建 HMAC
+func newHMAC(key []byte) *hmacState {
+	h := &hmacState{}
 	var k [hmacBlockSize]byte
 	if len(key) > hmacBlockSize {
-		hashed := Sum(key)
+		hashed := sumDigest(key)
 		copy(k[:], hashed[:])
 	} else {
 		copy(k[:], key)
 	}
 
-	inner, outer := deriveHMACStates(k)
-
-	h := &HMAC{
-		inner: inner,
-		outer: outer,
-		key:   k,
+	for i := 0; i < hmacBlockSize; i++ {
+		h.ipad[i] = k[i] ^ 0x36
+		h.opad[i] = k[i] ^ 0x5C
 	}
+
+	h.inner = newHash()
+	h.outer = newHash()
+	h.Reset()
 	return h
 }
 
-// deriveHMACStates 从密钥派生 inner/outer 两个 Hash，把 ipad/opad 异或到 ARX Hash 初始状态上
-func deriveHMACStates(k [hmacBlockSize]byte) (*Hash, *Hash) {
-	inner := NewHash()
-	outer := NewHash()
-	applyHMACKeyState(inner, outer, k)
-	return inner, outer
+// Reset 复位到密钥初始状态
+func (h *hmacState) Reset() {
+	h.inner.Reset()
+	h.inner.Write(h.ipad[:])
+	h.outer.Reset()
+	h.outer.Write(h.opad[:])
 }
 
-// applyHMACKeyState 把 ipad/opad 异或到已有的 inner/outer 状态上：先复位计数再施加密钥状态，
-// 复用现成的 Hash 结构，不再每次重新分配
-func applyHMACKeyState(inner, outer *Hash, k [hmacBlockSize]byte) {
-	inner.Reset()
-	outer.Reset()
-
-	var ipad, opad [hmacBlockSize]byte
-	for i := 0; i < hmacBlockSize; i++ {
-		ipad[i] = k[i] ^ 0x36
-		opad[i] = k[i] ^ 0x5C
-	}
-
-	var ipadState, opadState [8]uint32
-	loadBlockWordsLE(&ipadState, ipad[:])
-	loadBlockWordsLE(&opadState, opad[:])
-	for i := 0; i < 8; i++ {
-		inner.state[i] ^= ipadState[i]
-		outer.state[i] ^= opadState[i]
-	}
-}
-
-// Reset 复位到密钥初始状态，复用已有的 inner/outer
-func (h *HMAC) Reset() {
-	if h.inner == nil || h.outer == nil {
-		// 零值 HMAC 还没底层 Hash 时才分配
-		h.inner, h.outer = deriveHMACStates(h.key)
-		return
-	}
-	applyHMACKeyState(h.inner, h.outer, h.key)
-}
-
-func (h *HMAC) Write(data []byte) (int, error) {
+func (h *hmacState) Write(data []byte) (int, error) {
 	return h.inner.Write(data)
 }
 
-func (h *HMAC) Sum() [32]byte {
-	innerCopy := *h.inner
-	innerHash := innerCopy.Sum()
+func (h *hmacState) sumDigest() [32]byte {
+	innerHash := h.inner.sumDigest()
 
-	outerCopy := *h.outer
-	outerCopy.Write(innerHash[:])
-	return outerCopy.Sum()
+	// outer 每次重新写入 opad 与 inner 摘要，sumDigest 可重复调用
+	h.outer.Reset()
+	h.outer.Write(h.opad[:])
+	h.outer.Write(innerHash[:])
+	return h.outer.sumDigest()
 }
 
-// Compute 一次性计算 HMAC
-func Compute(key, message []byte) [32]byte {
-	h := NewHMAC(key)
+// computeHMAC 一次性计算 HMAC
+func computeHMAC(key, message []byte) [32]byte {
+	h := newHMAC(key)
 	h.Write(message)
-	return h.Sum()
+	return h.sumDigest()
 }
 
 // 密钥派生函数
 
-// HKDFExtract HKDF 提取，HMAC(salt, ikm)
-func HKDFExtract(ikm, salt []byte) [kdfHashLen]byte {
+// hkdfExtract hkdfDerive 提取，HMAC(salt, ikm)
+func hkdfExtract(ikm, salt []byte) [kdfHashLen]byte {
 	if salt == nil {
 		salt = make([]byte, kdfHashLen)
 	}
-	return Compute(salt, ikm)
+	return computeHMAC(salt, ikm)
 }
 
-// HKDFExpand HKDF 扩展
-func HKDFExpand(prk [kdfHashLen]byte, info []byte, length int) ([]byte, error) {
+// hkdfExpand hkdfDerive 扩展
+func hkdfExpand(prk [kdfHashLen]byte, info []byte, length int) ([]byte, error) {
 	if length <= 0 {
-		return nil, fmt.Errorf("bastion HKDF expand: invalid length %d", length)
+		return nil, fmt.Errorf("bastion hkdfDerive expand: invalid length %d", length)
 	}
 	if length > 255*kdfHashLen {
-		return nil, fmt.Errorf("bastion HKDF expand: length %d exceeds max %d", length, 255*kdfHashLen)
+		return nil, fmt.Errorf("bastion hkdfDerive expand: length %d exceeds max %d", length, 255*kdfHashLen)
 	}
 
 	result := make([]byte, 0, length)
@@ -3091,7 +2993,7 @@ func HKDFExpand(prk [kdfHashLen]byte, info []byte, length int) ([]byte, error) {
 	hasPrev := false
 
 	// HMAC 实例复用一个：每轮 Reset 后重新吸收，省掉每轮构造底层 Hash 的分配
-	h := NewHMAC(prk[:])
+	h := newHMAC(prk[:])
 	for counter := byte(1); len(result) < length; counter++ {
 		h.Reset()
 		if hasPrev {
@@ -3099,7 +3001,7 @@ func HKDFExpand(prk [kdfHashLen]byte, info []byte, length int) ([]byte, error) {
 		}
 		h.Write(info)
 		h.Write([]byte{counter})
-		prev = h.Sum()
+		prev = h.sumDigest()
 		hasPrev = true
 		result = append(result, prev[:]...)
 	}
@@ -3107,14 +3009,14 @@ func HKDFExpand(prk [kdfHashLen]byte, info []byte, length int) ([]byte, error) {
 	return result[:length], nil
 }
 
-// HKDF 完整的 HKDF 派生
-func HKDF(ikm, salt, info []byte, length int) ([]byte, error) {
-	prk := HKDFExtract(ikm, salt)
-	return HKDFExpand(prk, info, length)
+// hkdfDerive 完整的 hkdfDerive 派生
+func hkdfDerive(ikm, salt, info []byte, length int) ([]byte, error) {
+	prk := hkdfExtract(ikm, salt)
+	return hkdfExpand(prk, info, length)
 }
 
 // PBKDF2 密码基密钥派生，按 RFC 2898
-func PBKDF2(password, salt []byte, iterations, keyLen int) ([]byte, error) {
+func pbkdf2Derive(password, salt []byte, iterations, keyLen int) ([]byte, error) {
 	if iterations < 1 {
 		return nil, fmt.Errorf("bastion PBKDF2: iterations must be >= 1, got %d", iterations)
 	}
@@ -3125,7 +3027,7 @@ func PBKDF2(password, salt []byte, iterations, keyLen int) ([]byte, error) {
 		return nil, fmt.Errorf("bastion PBKDF2: password must not be empty")
 	}
 
-	// 输出长度上限为 int 最大值减一块取整余量，保证下面的块数乘法不会溢出；
+	// 输出长度上限与 C++ 一致（int 最大值减一块取整余量），保证下面的块数乘法不会溢出，
 	// 32 位平台上超大 keyLen 会让 numBlocks*kdfHashLen 溢出成负数导致 make 直接 panic
 	if keyLen > (1<<31)-32 {
 		return nil, fmt.Errorf("bastion PBKDF2: keyLen too large")
@@ -3145,9 +3047,13 @@ func PBKDF2(password, salt []byte, iterations, keyLen int) ([]byte, error) {
 	}
 
 	// RFC 2898 各输出块链完全独立，多核并行每个 worker 处理一段块区间
+	// 每个 worker 至少 4 块，迭代热点才能走 4 链 SIMD
 	workers := getOptimalWorkerCount(numBlocks * kdfHashLen)
-	if workers > numBlocks {
-		workers = numBlocks
+	if workers > numBlocks/4 {
+		workers = numBlocks / 4
+	}
+	if workers < 1 {
+		workers = 1
 	}
 	var wg sync.WaitGroup
 	blocksPerWorker := (numBlocks + workers - 1) / workers
@@ -3163,7 +3069,15 @@ func PBKDF2(password, salt []byte, iterations, keyLen int) ([]byte, error) {
 		wg.Add(1)
 		go func(s, e int) {
 			defer wg.Done()
-			for idx := s; idx < e; idx++ {
+			idx := s
+			for idx+3 < e {
+				acc := pbkdf2Block4(password, salt, iterations, [4]int{idx, idx + 1, idx + 2, idx + 3})
+				for lane := 0; lane < 4; lane++ {
+					copy(result[(idx-1+lane)*kdfHashLen:], acc[lane][:])
+				}
+				idx += 4
+			}
+			for ; idx < e; idx++ {
 				acc := pbkdf2Block(password, salt, iterations, idx)
 				copy(result[(idx-1)*kdfHashLen:], acc[:])
 			}
@@ -3176,21 +3090,22 @@ func PBKDF2(password, salt []byte, iterations, keyLen int) ([]byte, error) {
 
 // pbkdf2Block 计算 PBKDF2 的第 blockIdx 个输出块（各块独立，可并行）
 func pbkdf2Block(password, salt []byte, iterations, blockIdx int) [kdfHashLen]byte {
-	h := NewHMAC(password)
+	h := newHMAC(password)
 	h.Write(salt)
-	// PBKDF2 块索引按 RFC 2898 使用大端序编码
+	// PBKDF2 块索引按 RFC 2898 使用大端序编码，保持与标准兼容。
 	var beBlock [4]byte
 	binary.BigEndian.PutUint32(beBlock[:], uint32(blockIdx))
 	h.Write(beBlock[:])
-	uPrev := h.Sum()
+	uPrev := h.sumDigest()
 
 	var accumulator [kdfHashLen]byte
 	copy(accumulator[:], uPrev[:])
 
-	for j := 2; j <= iterations; j++ {
+	// 用 j < iterations 计数：32 位平台上 j 取到 MaxInt32 时 j++ 会溢出成负数
+	for j := 1; j < iterations; j++ {
 		h.Reset()
 		h.Write(uPrev[:])
-		uCurr := h.Sum()
+		uCurr := h.sumDigest()
 
 		for k := 0; k < kdfHashLen; k++ {
 			accumulator[k] ^= uCurr[k]
@@ -3200,35 +3115,1743 @@ func pbkdf2Block(password, salt []byte, iterations, blockIdx int) [kdfHashLen]by
 	return accumulator
 }
 
-// DeriveKey（BLAKE3风格密钥派生）
+// pbkdf2Block4 一次算 4 个输出块，迭代热点走 4 链 SIMD
+func pbkdf2Block4(password, salt []byte, iterations int, blockIdx [4]int) [4][kdfHashLen]byte {
+	var acc, u [4][kdfHashLen]byte
 
-// DeriveKey BLAKE3 风格密钥派生，用 context+"\x00"+keyMaterial 的哈希作为密钥，CTR 扩展
-func DeriveKey(context string, keyMaterial []byte, length int) []byte {
+	// U1 = HMAC(password, salt || BE32(idx))，salt 长度不固定，走标量 HMAC
+	for lane := 0; lane < 4; lane++ {
+		h := newHMAC(password)
+		h.Write(salt)
+		var beBlock [4]byte
+		binary.BigEndian.PutUint32(beBlock[:], uint32(blockIdx[lane]))
+		h.Write(beBlock[:])
+		u[lane] = h.sumDigest()
+		acc[lane] = u[lane]
+	}
+
+	// 迭代热点：密钥不变量只算一次，U 都是 32 字节，4 条链同拍压缩
+	ctx := newHmacCtx(password)
+	for j := 1; j < iterations; j++ {
+		u = ctx.compute(&u)
+		for lane := 0; lane < 4; lane++ {
+			for k := 0; k < kdfHashLen; k++ {
+				acc[lane][k] ^= u[lane][k]
+			}
+		}
+	}
+
+	for lane := 0; lane < 4; lane++ {
+		zeroizeBytes(u[lane][:])
+	}
+	return acc
+}
+
+// ==================== 统一对外接口 ====================
+// 算法编号
+const (
+	AlgBlock  int32 = 1
+	AlgCTR    int32 = 2
+	AlgCBC    int32 = 3
+	AlgXTS    int32 = 4
+	AlgAEAD   int32 = 5
+	AlgHash   int32 = 6
+	AlgXOF    int32 = 7
+	AlgMAC    int32 = 8
+	AlgKDF    int32 = 9
+	AlgRandom int32 = 10
+)
+
+// 操作或子模式，按 Alg 取用
+const (
+	ModeDefault int32 = 0
+	ModeEncrypt int32 = 1
+	ModeDecrypt int32 = 2
+	ModeSeal    int32 = 3
+	ModeOpen    int32 = 4
+)
+
+// KDF 子模式
+const (
+	ModeHKDF   int32 = 1
+	ModePBKDF2 int32 = 2
+	ModeDerive int32 = 3
+)
+
+// RANDOM 子模式
+const (
+	ModeRandomBytes  int32 = 1
+	ModeRandomNonce  int32 = 2
+	ModeRandomHealth int32 = 3
+)
+
+// 返回码
+const (
+	CodeOK          int32 = 0
+	CodeAuthFail    int32 = 1
+	CodeArg         int32 = -1
+	CodeIO          int32 = -2
+	CodeBuffer      int32 = -3
+	CodeRange       int32 = -4
+	CodeState       int32 = -5
+	CodeUnsupported int32 = -6
+	CodeData        int32 = -7
+)
+
+// 流式处理单块大小
+const (
+	kStreamChunk = 4 * 1024 * 1024
+	kProcChunk   = 1024 * 1024
+)
+
+// Source 输入来源，Mem 非 nil 走内存，否则走 Reader
+type Source struct {
+	Mem    []byte
+	Reader io.Reader
+}
+
+// Sink 输出目标，Mem 非 nil 走内存，否则走 Writer
+type Sink struct {
+	Mem    []byte
+	Writer io.Writer
+	OutLen *int64
+}
+
+// Request 一次请求的全部参数
+type Request struct {
+	Alg, Mode  int32
+	Key, Key2  []byte
+	IV, AD     []byte
+	Tag, Info  []byte
+	Salt       []byte
+	Iterations int32
+	OutLen     int64
+	Sector     uint64
+	SectorSize uint32
+	Offset     int64
+	Src        Source
+	Dst        Sink
+	OutTag     []byte
+}
+
+// Result 执行结果，Processed 是已处理的输入字节数，Written 是实际输出字节数
+type Result struct {
+	Code      int32
+	Processed int64
+	Written   int64
+}
+
+// Ctx 增量调用上下文
+type Ctx struct {
+	proc      streamProc
+	alg       int32
+	processed int64
+	outLen    *int64
+	finished  bool
+	failed    bool
+}
+
+// sinkWriter 统一输出，内存和 Writer 两种目标走同一套计数
+type sinkWriter struct {
+	mem     []byte
+	w       io.Writer
+	written int64
+	err     int32
+}
+
+func (s *sinkWriter) write(p []byte) bool {
+	if len(p) == 0 {
+		return true
+	}
+	n := int64(len(p))
+	if s.mem != nil {
+		if n > int64(len(s.mem))-s.written {
+			s.err = CodeBuffer
+			return false
+		}
+		copy(s.mem[s.written:s.written+n], p)
+	} else if s.w != nil {
+		wn, err := s.w.Write(p)
+		if err != nil || int64(wn) != n {
+			s.err = CodeIO
+			return false
+		}
+	} else {
+		s.err = CodeArg
+		return false
+	}
+	s.written += n
+	return true
+}
+
+// sourceReader 统一输入，内存模式直接按位置取，Reader 模式负责把缓冲读满
+type sourceReader struct {
+	mem     []byte
+	memMode bool
+	pos     int64
+	r       io.Reader
+}
+
+func (s *sourceReader) init(src Source) {
+	s.memMode = src.Mem != nil
+	s.mem = src.Mem
+	s.r = src.Reader
+}
+
+// read 返回实际读到的字节数，eof 表示数据已经读完，ok 为 false 表示读出错
+func (s *sourceReader) read(buf []byte) (n int, eof bool, ok bool) {
+	if len(buf) == 0 {
+		return 0, true, true
+	}
+	if s.memMode {
+		remain := int64(len(s.mem)) - s.pos
+		if remain <= 0 {
+			return 0, true, true
+		}
+		n = len(buf)
+		if int64(n) > remain {
+			n = int(remain)
+		}
+		copy(buf[:n], s.mem[s.pos:s.pos+int64(n)])
+		s.pos += int64(n)
+		return n, s.pos >= int64(len(s.mem)), true
+	}
+	if s.r == nil {
+		return 0, false, false
+	}
+	got := 0
+	empty := 0
+	for got < len(buf) {
+		m, err := s.r.Read(buf[got:])
+		if m < 0 || m > len(buf)-got {
+			return got, false, false
+		}
+		if m > 0 {
+			got += m
+			empty = 0
+		}
+		if err != nil {
+			if err == io.EOF {
+				return got, true, true
+			}
+			return got, false, false
+		}
+		if m == 0 {
+			empty++
+			if empty > maxEmptyReads {
+				return got, false, false
+			}
+		}
+	}
+	return got, false, true
+}
+
+func hasSource(r *Request) bool {
+	return r.Src.Mem != nil || r.Src.Reader != nil
+}
+
+func hasSink(r *Request) bool {
+	return r.Dst.Mem != nil || r.Dst.Writer != nil
+}
+
+// validateRequest 检查算法参数，requireSource 为 false 时只检查算法参数，供增量入口使用
+func validateRequest(r *Request, requireSource bool) int32 {
+	if r.Alg < AlgBlock || r.Alg > AlgRandom {
+		return CodeArg
+	}
+	if !hasSink(r) {
+		return CodeArg
+	}
+	if requireSource && r.Alg != AlgRandom && r.Alg != AlgKDF && !hasSource(r) {
+		return CodeArg
+	}
+	if r.Offset < 0 {
+		return CodeArg
+	}
+
+	// 输出与输入重叠的规则：只有分组、CTR、XTS 和 CBC 加密允许原地处理
+	if r.Src.Mem != nil && r.Dst.Mem != nil && len(r.Src.Mem) > 0 && len(r.Dst.Mem) > 0 &&
+		&r.Src.Mem[0] == &r.Dst.Mem[0] {
+		switch r.Alg {
+		case AlgAEAD, AlgHash, AlgMAC, AlgXOF, AlgKDF:
+			return CodeArg
+		}
+		if r.Alg == AlgCBC && r.Mode == ModeDecrypt {
+			return CodeArg
+		}
+	}
+
+	switch r.Alg {
+	case AlgBlock:
+		if r.Mode != ModeEncrypt && r.Mode != ModeDecrypt {
+			return CodeArg
+		}
+		if len(r.Key) != blockSize {
+			return CodeArg
+		}
+		if r.Src.Mem == nil || len(r.Src.Mem) != blockSize {
+			return CodeArg
+		}
+		if r.Dst.Mem != nil && len(r.Dst.Mem) < blockSize {
+			return CodeBuffer
+		}
+
+	case AlgCTR:
+		if len(r.Key) != blockSize {
+			return CodeArg
+		}
+		if len(r.IV) != nonceSize {
+			return CodeArg
+		}
+
+	case AlgCBC:
+		if r.Mode != ModeEncrypt && r.Mode != ModeDecrypt {
+			return CodeArg
+		}
+		if len(r.Key) != blockSize {
+			return CodeArg
+		}
+		if len(r.IV) != blockSize {
+			return CodeArg
+		}
+		if r.Offset != 0 {
+			return CodeUnsupported
+		}
+		if r.Src.Mem != nil && r.Mode == ModeDecrypt && len(r.Src.Mem)%blockSize != 0 {
+			return CodeData
+		}
+
+	case AlgXTS:
+		if r.Mode != ModeEncrypt && r.Mode != ModeDecrypt {
+			return CodeArg
+		}
+		if len(r.Key) != blockSize || len(r.Key2) != blockSize {
+			return CodeArg
+		}
+		if r.Offset != 0 {
+			return CodeUnsupported
+		}
+
+	case AlgAEAD:
+		if r.Mode != ModeSeal && r.Mode != ModeOpen {
+			return CodeArg
+		}
+		if len(r.Key) != blockSize {
+			return CodeArg
+		}
+		if len(r.IV) != nonceSize {
+			return CodeArg
+		}
+		if r.Mode == ModeSeal {
+			if r.OutTag != nil && len(r.OutTag) < tagSize {
+				return CodeArg
+			}
+		} else {
+			if r.Tag != nil && len(r.Tag) != tagSize {
+				return CodeArg
+			}
+			if r.Tag == nil && (r.Src.Mem == nil || len(r.Src.Mem) < tagSize) {
+				return CodeArg
+			}
+		}
+
+	case AlgHash:
+		// 无额外参数
+
+	case AlgXOF:
+		if r.OutLen <= 0 {
+			return CodeArg
+		}
+
+	case AlgMAC:
+		// 密钥长度不固定，超过 32 字节时内部先做一次哈希
+
+	case AlgKDF:
+		if r.OutLen <= 0 {
+			return CodeArg
+		}
+		switch r.Mode {
+		case ModeHKDF:
+			if r.OutLen > 255*kdfHashLen {
+				return CodeArg
+			}
+		case ModePBKDF2:
+			if len(r.Key) == 0 {
+				return CodeArg
+			}
+			if r.Iterations < 1 {
+				return CodeArg
+			}
+			if r.OutLen > 0x7FFFFFFF-31 {
+				return CodeArg
+			}
+		case ModeDerive:
+			if r.Src.Mem == nil {
+				return CodeArg
+			}
+		default:
+			return CodeArg
+		}
+
+	case AlgRandom:
+		switch r.Mode {
+		case ModeRandomBytes:
+			if r.OutLen < 0 {
+				return CodeArg
+			}
+		case ModeRandomNonce:
+			if r.Dst.Mem != nil && len(r.Dst.Mem) < nonceSize {
+				return CodeBuffer
+			}
+		case ModeRandomHealth:
+			if r.Dst.Mem == nil || len(r.Dst.Mem) < 1 {
+				return CodeArg
+			}
+		default:
+			return CodeArg
+		}
+	}
+	return CodeOK
+}
+
+// ctrCryptChunk 从指定 counter 块开始做整段 CTR 异或
+func ctrCryptChunk(c *blockCipher, counter, dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	blocks := len(src) / blockSize
+	fullBytes := blocks * blockSize
+	if fullBytes >= parallelThreshold {
+		ctrCryptParallel(c, dst[:fullBytes], src[:fullBytes], counter)
+	} else if fullBytes > 0 {
+		encryptBlocksBatch4(c, dst[:fullBytes], src[:fullBytes], counter)
+	}
+	if fullBytes < len(src) {
+		var tailCtr [blockSize]byte
+		copy(tailCtr[:], counter)
+		base := binary.LittleEndian.Uint64(counter[ctrCounterSize:]) + uint64(blocks)
+		binary.LittleEndian.PutUint64(tailCtr[ctrCounterSize:], base)
+		var ks [blockSize]byte
+		c.Encrypt(ks[:], tailCtr[:])
+		xorWords(dst[fullBytes:], src[fullBytes:], ks[:len(src)-fullBytes])
+	}
+}
+
+// ctrCryptAt 从任意字节偏移开始异或，counter 前 24 字节是 nonce，后 8 字节是起始计数器
+func ctrCryptAt(c *blockCipher, baseCounter *[blockSize]byte, byteOffset int64, in, out []byte) {
+	if len(in) == 0 {
+		return
+	}
+	// 累计偏移按无符号计算：偏移相加溢出成负数时也不会得到负的块内偏移
+	off := uint64(byteOffset)
+	base := binary.LittleEndian.Uint64(baseCounter[ctrCounterSize:]) + off/blockSize
+	skip := int(off % blockSize)
+	pos := 0
+
+	// 起始位置不在块边界，先取一个密钥流块把块内剩余部分消化掉
+	if skip != 0 {
+		var ctr [blockSize]byte
+		copy(ctr[:ctrCounterSize], baseCounter[:ctrCounterSize])
+		binary.LittleEndian.PutUint64(ctr[ctrCounterSize:], base)
+		var ks [blockSize]byte
+		c.Encrypt(ks[:], ctr[:])
+		n := blockSize - skip
+		if n > len(in) {
+			n = len(in)
+		}
+		xorWords(out[:n], in[:n], ks[skip:skip+n])
+		pos = n
+		base++
+	}
+
+	// 剩余部分按 64MB 一段交给批量 CTR，内部自己再按 SIMD 和多核分发
+	for pos < len(in) {
+		remain := len(in) - pos
+		chunk := remain
+		if chunk > 64*1024*1024 {
+			chunk = 64 * 1024 * 1024
+		}
+		var ctr [blockSize]byte
+		copy(ctr[:ctrCounterSize], baseCounter[:ctrCounterSize])
+		binary.LittleEndian.PutUint64(ctr[ctrCounterSize:], base)
+		ctrCryptChunk(c, ctr[:], out[pos:pos+chunk], in[pos:pos+chunk])
+		base += uint64((chunk + blockSize - 1) / blockSize)
+		pos += chunk
+	}
+}
+
+// streamProc 分块处理器，一次性执行和增量执行共用同一套状态机
+type streamProc interface {
+	update(in []byte) bool
+	finish() int32
+	written() int64
+	failCode() int32
+	close()
+}
+
+type procBase struct {
+	out sinkWriter
+}
+
+func (p *procBase) written() int64 { return p.out.written }
+
+func (p *procBase) failCode() int32 {
+	if p.out.err != CodeOK {
+		return p.out.err
+	}
+	return CodeIO
+}
+
+func (p *procBase) close() {}
+
+// ctrProc CTR 计数器和偏移一起推进，天然可以任意分块
+type ctrProc struct {
+	procBase
+	cipher     *blockCipher
+	counter    [blockSize]byte
+	baseOffset int64
+	consumed   int64
+	buf        []byte
+}
+
+func newCtrProc(r *Request) *ctrProc {
+	c, _ := newCipher(r.Key)
+	p := &ctrProc{
+		cipher:     c,
+		buf:        make([]byte, kProcChunk),
+		baseOffset: r.Offset,
+	}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	copy(p.counter[:ctrCounterSize], r.IV)
+	return p
+}
+
+func (p *ctrProc) update(in []byte) bool {
+	for len(in) > 0 {
+		n := len(in)
+		if n > len(p.buf) {
+			n = len(p.buf)
+		}
+		ctrCryptAt(p.cipher, &p.counter, p.baseOffset+p.consumed, in[:n], p.buf[:n])
+		if !p.out.write(p.buf[:n]) {
+			return false
+		}
+		p.consumed += int64(n)
+		in = in[n:]
+	}
+	return true
+}
+
+func (p *ctrProc) finish() int32 { return CodeOK }
+
+func (p *ctrProc) close() { p.cipher.Zeroize() }
+
+// cbcEncProc CBC 加密，不足一块的尾巴留到 finish，最后补 PKCS#7
+type cbcEncProc struct {
+	procBase
+	cipher   *blockCipher
+	prev     [blockSize]byte
+	carry    [blockSize]byte
+	carryLen int
+	buf      []byte
+	bufLen   int
+}
+
+func newCbcEncProc(r *Request) *cbcEncProc {
+	c, _ := newCipher(r.Key)
+	p := &cbcEncProc{cipher: c, buf: make([]byte, kProcChunk)}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	copy(p.prev[:], r.IV)
+	return p
+}
+
+func (p *cbcEncProc) flush() bool {
+	if p.bufLen == 0 {
+		return true
+	}
+	ok := p.out.write(p.buf[:p.bufLen])
+	p.bufLen = 0
+	return ok
+}
+
+func (p *cbcEncProc) pushBlock(blk []byte) bool {
+	if p.bufLen+blockSize > len(p.buf) && !p.flush() {
+		return false
+	}
+	cbcEncryptBlock(p.cipher, p.buf[p.bufLen:p.bufLen+blockSize], blk, p.prev[:])
+	p.bufLen += blockSize
+	return true
+}
+
+func (p *cbcEncProc) update(in []byte) bool {
+	if p.carryLen > 0 {
+		take := blockSize - p.carryLen
+		if take > len(in) {
+			take = len(in)
+		}
+		copy(p.carry[p.carryLen:], in[:take])
+		p.carryLen += take
+		in = in[take:]
+		if p.carryLen == blockSize {
+			if !p.pushBlock(p.carry[:]) {
+				return false
+			}
+			p.carryLen = 0
+		}
+	}
+	fullBytes := (len(in) / blockSize) * blockSize
+	for off := 0; off < fullBytes; off += blockSize {
+		if !p.pushBlock(in[off : off+blockSize]) {
+			return false
+		}
+	}
+	if remain := len(in) - fullBytes; remain > 0 {
+		copy(p.carry[:], in[fullBytes:])
+		p.carryLen = remain
+	}
+	return true
+}
+
+func (p *cbcEncProc) finish() int32 {
+	padLen := blockSize - p.carryLen
+	for i := p.carryLen; i < blockSize; i++ {
+		p.carry[i] = byte(padLen)
+	}
+	if !p.pushBlock(p.carry[:]) {
+		return p.out.err
+	}
+	p.carryLen = 0
+	if !p.flush() {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+func (p *cbcEncProc) close() { p.cipher.Zeroize() }
+
+// cbcDecProc CBC 解密，最后一块先扣住，收尾时才能校验填充
+type cbcDecProc struct {
+	procBase
+	cipher     *blockCipher
+	prev       [blockSize]byte
+	pending    [blockSize]byte
+	hasPending bool
+	carry      [blockSize]byte
+	carryLen   int
+	batchSrc   []byte
+	batchDst   []byte
+	batchCount int
+}
+
+func newCbcDecProc(r *Request) *cbcDecProc {
+	c, _ := newCipher(r.Key)
+	p := &cbcDecProc{
+		cipher:   c,
+		batchSrc: make([]byte, kProcChunk),
+		batchDst: make([]byte, kProcChunk),
+	}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	copy(p.prev[:], r.IV)
+	return p
+}
+
+func (p *cbcDecProc) flushBatch() bool {
+	if p.batchCount == 0 {
+		return true
+	}
+	n := p.batchCount * blockSize
+	cbcDecryptBlocks(p.cipher, p.batchDst[:n], p.batchSrc[:n])
+	for i := 0; i < p.batchCount; i++ {
+		off := i * blockSize
+		xorBytes(p.batchDst[off:off+blockSize], p.prev[:])
+		copy(p.prev[:], p.batchSrc[off:off+blockSize])
+	}
+	ok := p.out.write(p.batchDst[:n])
+	p.batchCount = 0
+	return ok
+}
+
+func (p *cbcDecProc) feedBlock(blk []byte) bool {
+	if p.hasPending {
+		if p.batchCount*blockSize+blockSize > len(p.batchSrc) && !p.flushBatch() {
+			return false
+		}
+		off := p.batchCount * blockSize
+		copy(p.batchSrc[off:off+blockSize], p.pending[:])
+		p.batchCount++
+	}
+	copy(p.pending[:], blk)
+	p.hasPending = true
+	return true
+}
+
+func (p *cbcDecProc) update(in []byte) bool {
+	if p.carryLen > 0 {
+		take := blockSize - p.carryLen
+		if take > len(in) {
+			take = len(in)
+		}
+		copy(p.carry[p.carryLen:], in[:take])
+		p.carryLen += take
+		in = in[take:]
+		if p.carryLen == blockSize {
+			if !p.feedBlock(p.carry[:]) {
+				return false
+			}
+			p.carryLen = 0
+		}
+	}
+	fullBytes := (len(in) / blockSize) * blockSize
+	for off := 0; off < fullBytes; off += blockSize {
+		if !p.feedBlock(in[off : off+blockSize]) {
+			return false
+		}
+	}
+	if remain := len(in) - fullBytes; remain > 0 {
+		copy(p.carry[:], in[fullBytes:])
+		p.carryLen = remain
+	}
+	return true
+}
+
+func (p *cbcDecProc) finish() int32 {
+	// 密文必须是 32 的整数倍，尾部零头说明数据被截断
+	if p.carryLen != 0 || !p.hasPending {
+		return CodeData
+	}
+	if !p.flushBatch() {
+		return p.out.err
+	}
+
+	var plain [blockSize]byte
+	p.cipher.Decrypt(plain[:], p.pending[:])
+	xorBytes(plain[:], p.prev[:])
+
+	// 常量时间校验 PKCS#7 填充
+	padLen := int(plain[blockSize-1])
+	pad := uint32(padLen)
+	bad := byte(((pad-1)>>31)|((uint32(blockSize)-pad)>>31)) & 1
+	for i := 0; i < blockSize; i++ {
+		b := plain[blockSize-1-i]
+		idxDiff := uint32(int32(padLen - i - 1))
+		mask := byte(0) - byte((idxDiff>>31)^1)
+		bad |= (b ^ byte(padLen)) & mask
+	}
+	if subtle.ConstantTimeEq(int32(bad), 0) != 1 {
+		return CodeData
+	}
+
+	writeLen := blockSize - padLen
+	if writeLen > 0 && !p.out.write(plain[:writeLen]) {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+func (p *cbcDecProc) close() { p.cipher.Zeroize() }
+
+// xtsProc XTS 始终扣住最后 32 字节，收尾时再做密文窃取
+type xtsProc struct {
+	procBase
+	c1      *blockCipher
+	c2      *blockCipher
+	tweak   [blockSize]byte
+	pending []byte
+	encrypt bool
+}
+
+func newXtsProc(r *Request) *xtsProc {
+	c1, _ := newCipher(r.Key)
+	c2, _ := newCipher(r.Key2)
+	p := &xtsProc{
+		c1:      c1,
+		c2:      c2,
+		encrypt: r.Mode == ModeEncrypt,
+		pending: make([]byte, 0, blockSize),
+	}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	binary.LittleEndian.PutUint64(p.tweak[24:], r.Sector)
+	c2.Encrypt(p.tweak[:], p.tweak[:])
+	return p
+}
+
+func (p *xtsProc) update(in []byte) bool {
+	p.pending = append(p.pending, in...)
+	if len(p.pending) <= blockSize {
+		return true
+	}
+
+	// 只放出前面的完整块，尾部至少留 32 字节给密文窃取
+	emit := ((len(p.pending) - blockSize) / blockSize) * blockSize
+	if emit >= parallelThreshold {
+		p.tweak = xtsProcessFullBlocksParallel(p.c1, p.pending[:emit], p.tweak, p.encrypt)
+	} else {
+		p.tweak = xtsProcessSegment(p.c1, p.pending[:emit], p.tweak, p.encrypt)
+	}
+	if !p.out.write(p.pending[:emit]) {
+		return false
+	}
+	remain := copy(p.pending, p.pending[emit:])
+	p.pending = p.pending[:remain]
+	return true
+}
+
+func (p *xtsProc) finish() int32 {
+	if len(p.pending) < blockSize {
+		return CodeData
+	}
+	var tmp [64]byte
+	copy(tmp[:], p.pending)
+
+	fullBlocks := len(p.pending) / blockSize
+	partial := len(p.pending) % blockSize
+	processBlocks := fullBlocks
+	if partial > 0 {
+		processBlocks = fullBlocks - 1
+	}
+	t := p.tweak
+	if processBlocks > 0 {
+		t = xtsProcessSegment(p.c1, tmp[:processBlocks*blockSize], t, p.encrypt)
+	}
+	if partial > 0 {
+		if p.encrypt {
+			xtsCiphertextStealingEncrypt(p.c1, tmp[:], (fullBlocks-1)*blockSize, fullBlocks*blockSize, partial, t[:])
+		} else {
+			xtsCiphertextStealingDecrypt(p.c1, tmp[:], (fullBlocks-1)*blockSize, fullBlocks*blockSize, partial, t[:])
+		}
+	}
+	p.tweak = t
+	if !p.out.write(tmp[:len(p.pending)]) {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+func (p *xtsProc) close() {
+	p.c1.Zeroize()
+	p.c2.Zeroize()
+}
+
+// hashProc 哈希：吸收完在收尾时输出 32 字节摘要
+type hashProc struct {
+	procBase
+	h *hashState
+}
+
+func newHashProc(r *Request) *hashProc {
+	p := &hashProc{h: newHash()}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	return p
+}
+
+func (p *hashProc) update(in []byte) bool {
+	p.h.Write(in)
+	return true
+}
+
+func (p *hashProc) finish() int32 {
+	d := p.h.sumDigest()
+	if !p.out.write(d[:]) {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+// xofProc 输入边吸收，收尾时再按指定长度和偏移展开输出
+type xofProc struct {
+	procBase
+	h      *hashState
+	outLen int64
+	offset int64
+}
+
+func newXofProc(r *Request) *xofProc {
+	p := &xofProc{h: newHash(), outLen: r.OutLen, offset: r.Offset}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	return p
+}
+
+func (p *xofProc) update(in []byte) bool {
+	p.h.Write(in)
+	return true
+}
+
+func (p *xofProc) finish() int32 {
+	if p.outLen <= 0 {
+		return CodeOK
+	}
+	state := p.h.sumDigest()
+	var ctr [blockSize]byte
+	c, _ := newCipher(state[:])
+	zeros := make([]byte, kProcChunk)
+	buf := make([]byte, kProcChunk)
+	ok := true
+	for done := int64(0); done < p.outLen; {
+		n := p.outLen - done
+		if n > int64(len(buf)) {
+			n = int64(len(buf))
+		}
+		ctrCryptAt(c, &ctr, p.offset+done, zeros[:n], buf[:n])
+		if !p.out.write(buf[:n]) {
+			ok = false
+			break
+		}
+		done += n
+	}
+	c.Zeroize()
+	zeroizeBytes(zeros)
+	zeroizeBytes(buf)
+	zeroizeBytes(state[:])
+	if !ok {
+		if p.out.err != CodeOK {
+			return p.out.err
+		}
+		return CodeBuffer
+	}
+	return CodeOK
+}
+
+// macProc MAC：吸收完在收尾时输出 32 字节认证码
+type macProc struct {
+	procBase
+	h *hmacState
+}
+
+func newMacProc(r *Request) *macProc {
+	p := &macProc{h: newHMAC(r.Key)}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	return p
+}
+
+func (p *macProc) update(in []byte) bool {
+	p.h.Write(in)
+	return true
+}
+
+func (p *macProc) finish() int32 {
+	d := p.h.sumDigest()
+	if !p.out.write(d[:]) {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+// aeadJob 一块待认证的密文，done 关闭表示 HMAC 已经消费完这块缓冲
+type aeadJob struct {
+	data []byte
+	done chan struct{}
+}
+
+// aeadSealProc AEAD 加密：加密和算标签放在两个 goroutine 里流水
+type aeadSealProc struct {
+	procBase
+	cipher   *blockCipher
+	mac      *hmacState
+	counter  [blockSize]byte
+	offset   int64
+	consumed int64
+	adLen    int64
+	outTag   []byte
+
+	bufs     [2][]byte
+	dones    [2]chan struct{}
+	cur      int
+	jobs     chan aeadJob
+	drained  chan struct{}
+	stopOnce sync.Once
+}
+
+func newAeadSealProc(r *Request) *aeadSealProc {
+	encKey, macKey, _ := deriveAEADKeys(r.Key, r.IV)
+	c, _ := newCipher(encKey)
+	p := &aeadSealProc{
+		cipher:  c,
+		mac:     newHMAC(macKey),
+		offset:  r.Offset,
+		adLen:   int64(len(r.AD)),
+		outTag:  r.OutTag,
+		jobs:    make(chan aeadJob, 2),
+		drained: make(chan struct{}),
+	}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	p.mac.Write(r.AD)
+	copy(p.counter[:ctrCounterSize], r.IV)
+	for i := 0; i < 2; i++ {
+		p.bufs[i] = make([]byte, kProcChunk)
+		p.dones[i] = make(chan struct{})
+		close(p.dones[i])
+	}
+	zeroizeBytes(encKey)
+	zeroizeBytes(macKey)
+	go p.worker()
+	return p
+}
+
+func (p *aeadSealProc) worker() {
+	for job := range p.jobs {
+		p.mac.Write(job.data)
+		close(job.done)
+	}
+	close(p.drained)
+}
+
+func (p *aeadSealProc) stop() {
+	p.stopOnce.Do(func() {
+		close(p.jobs)
+		<-p.drained
+	})
+}
+
+func (p *aeadSealProc) update(in []byte) bool {
+	for len(in) > 0 {
+		n := len(in)
+		if n > len(p.bufs[0]) {
+			n = len(p.bufs[0])
+		}
+		cur := p.cur
+		<-p.dones[cur]
+		ctrCryptAt(p.cipher, &p.counter, p.offset+p.consumed, in[:n], p.bufs[cur][:n])
+		if !p.out.write(p.bufs[cur][:n]) {
+			return false
+		}
+		done := make(chan struct{})
+		p.dones[cur] = done
+		p.jobs <- aeadJob{data: p.bufs[cur][:n], done: done}
+		p.consumed += int64(n)
+		p.cur ^= 1
+		in = in[n:]
+	}
+	return true
+}
+
+func (p *aeadSealProc) finish() int32 {
+	p.stop()
+	if p.out.err != CodeOK {
+		return p.out.err
+	}
+	var lenBuf [16]byte
+	binary.LittleEndian.PutUint64(lenBuf[0:8], uint64(p.adLen))
+	binary.LittleEndian.PutUint64(lenBuf[8:16], uint64(p.out.written))
+	p.mac.Write(lenBuf[:])
+	full := p.mac.sumDigest()
+	var tag [tagSize]byte
+	copy(tag[:], full[:tagSize])
+	zeroizeBytes(full[:])
+	if p.outTag != nil {
+		if len(p.outTag) < tagSize {
+			return CodeArg
+		}
+		copy(p.outTag, tag[:])
+		return CodeOK
+	}
+	if !p.out.write(tag[:]) {
+		return p.out.err
+	}
+	return CodeOK
+}
+
+func (p *aeadSealProc) close() {
+	p.stop()
+	p.cipher.Zeroize()
+}
+
+// aeadOpenProc AEAD 解密：密文一边算标签一边解密，收尾时比较标签
+type aeadOpenProc struct {
+	procBase
+	cipher   *blockCipher
+	mac      *hmacState
+	counter  [blockSize]byte
+	offset   int64
+	consumed int64
+	adLen    int64
+	expected [tagSize]byte
+
+	ctBufs   [2][]byte
+	ptBufs   [2][]byte
+	dones    [2]chan struct{}
+	cur      int
+	jobs     chan aeadJob
+	drained  chan struct{}
+	stopOnce sync.Once
+}
+
+func newAeadOpenProc(r *Request) *aeadOpenProc {
+	encKey, macKey, _ := deriveAEADKeys(r.Key, r.IV)
+	c, _ := newCipher(encKey)
+	p := &aeadOpenProc{
+		cipher:  c,
+		mac:     newHMAC(macKey),
+		offset:  r.Offset,
+		adLen:   int64(len(r.AD)),
+		jobs:    make(chan aeadJob, 2),
+		drained: make(chan struct{}),
+	}
+	p.out.mem = r.Dst.Mem
+	p.out.w = r.Dst.Writer
+	copy(p.expected[:], r.Tag)
+	p.mac.Write(r.AD)
+	copy(p.counter[:ctrCounterSize], r.IV)
+	for i := 0; i < 2; i++ {
+		p.ctBufs[i] = make([]byte, kProcChunk)
+		p.ptBufs[i] = make([]byte, kProcChunk)
+		p.dones[i] = make(chan struct{})
+		close(p.dones[i])
+	}
+	zeroizeBytes(encKey)
+	zeroizeBytes(macKey)
+	go p.worker()
+	return p
+}
+
+func (p *aeadOpenProc) worker() {
+	for job := range p.jobs {
+		p.mac.Write(job.data)
+		close(job.done)
+	}
+	close(p.drained)
+}
+
+func (p *aeadOpenProc) stop() {
+	p.stopOnce.Do(func() {
+		close(p.jobs)
+		<-p.drained
+	})
+}
+
+func (p *aeadOpenProc) update(in []byte) bool {
+	for len(in) > 0 {
+		n := len(in)
+		if n > len(p.ctBufs[0]) {
+			n = len(p.ctBufs[0])
+		}
+		cur := p.cur
+		<-p.dones[cur]
+		copy(p.ctBufs[cur][:n], in[:n])
+		done := make(chan struct{})
+		p.dones[cur] = done
+		p.jobs <- aeadJob{data: p.ctBufs[cur][:n], done: done}
+		ctrCryptAt(p.cipher, &p.counter, p.offset+p.consumed, in[:n], p.ptBufs[cur][:n])
+		if !p.out.write(p.ptBufs[cur][:n]) {
+			return false
+		}
+		p.consumed += int64(n)
+		p.cur ^= 1
+		in = in[n:]
+	}
+	return true
+}
+
+func (p *aeadOpenProc) finish() int32 {
+	p.stop()
+	if p.out.err != CodeOK {
+		return p.out.err
+	}
+	var lenBuf [16]byte
+	binary.LittleEndian.PutUint64(lenBuf[0:8], uint64(p.adLen))
+	binary.LittleEndian.PutUint64(lenBuf[8:16], uint64(p.consumed))
+	p.mac.Write(lenBuf[:])
+	full := p.mac.sumDigest()
+	ok := subtle.ConstantTimeCompare(full[:tagSize], p.expected[:]) == 1
+	zeroizeBytes(full[:])
+	if !ok {
+		return CodeAuthFail
+	}
+	return CodeOK
+}
+
+func (p *aeadOpenProc) close() {
+	p.stop()
+	p.cipher.Zeroize()
+}
+
+// createProc 增量入口只支持本身就能分块的算法
+func createProc(r *Request) (streamProc, int32) {
+	switch r.Alg {
+	case AlgCTR:
+		return newCtrProc(r), CodeOK
+	case AlgCBC:
+		if r.Mode == ModeEncrypt {
+			return newCbcEncProc(r), CodeOK
+		}
+		return newCbcDecProc(r), CodeOK
+	case AlgXTS:
+		return newXtsProc(r), CodeOK
+	case AlgAEAD:
+		if r.Mode == ModeSeal {
+			return newAeadSealProc(r), CodeOK
+		}
+		return newAeadOpenProc(r), CodeOK
+	case AlgHash:
+		return newHashProc(r), CodeOK
+	case AlgXOF:
+		return newXofProc(r), CodeOK
+	case AlgMAC:
+		return newMacProc(r), CodeOK
+	default:
+		return nil, CodeUnsupported
+	}
+}
+
+// runProc 用分块处理器跑完整个输入
+func runProc(proc streamProc, r *Request) (int32, int64, int64) {
+	code := CodeOK
+	var processed int64
+
+	// 内存输入不用再开 4MB 中转缓冲，直接把整块交给处理器
+	if r.Src.Mem != nil {
+		if len(r.Src.Mem) > 0 && !proc.update(r.Src.Mem) {
+			code = proc.failCode()
+		} else {
+			processed = int64(len(r.Src.Mem))
+		}
+		if code == CodeOK {
+			code = proc.finish()
+		}
+		return code, processed, proc.written()
+	}
+
+	sr := sourceReader{}
+	sr.init(r.Src)
+	bufPtr := streamBufPool.Get().(*[]byte)
+	defer streamBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		n, eof, ok := sr.read(buf)
+		if !ok {
+			code = CodeIO
+			break
+		}
+		if n > 0 {
+			if !proc.update(buf[:n]) {
+				code = proc.failCode()
+				break
+			}
+			processed += int64(n)
+		}
+		if eof {
+			break
+		}
+	}
+	if code == CodeOK {
+		code = proc.finish()
+	}
+	return code, processed, proc.written()
+}
+
+// cbcEncryptInto 一次性 CBC 加密，返回输出长度
+func cbcEncryptInto(c *blockCipher, iv, dst, src []byte) int {
+	var prev [blockSize]byte
+	copy(prev[:], iv)
+	n := len(src)
+	full := (n / blockSize) * blockSize
+	for i := 0; i < full; i += blockSize {
+		cbcEncryptBlock(c, dst[i:i+blockSize], src[i:i+blockSize], prev[:])
+	}
+	var final [blockSize]byte
+	copy(final[:], src[full:])
+	padLen := blockSize - (n - full)
+	for i := n - full; i < blockSize; i++ {
+		final[i] = byte(padLen)
+	}
+	cbcEncryptBlock(c, dst[full:full+blockSize], final[:], prev[:])
+	return full + blockSize
+}
+
+// aeadComputeTag 计算 ad||ct||le64(adLen)||le64(ctLen) 的 HMAC，取前 16 字节
+func aeadComputeTag(macKey, ad, ct []byte) [tagSize]byte {
+	mac := newHMAC(macKey)
+	mac.Write(ad)
+	mac.Write(ct)
+	aeadWriteMACLen(mac, len(ad), len(ct))
+	full := mac.sumDigest()
+	tag := aeadTagFromHMAC(full)
+	zeroizeBytes(full[:])
+	return tag
+}
+
+// executeKDF 执行密钥派生
+func executeKDF(r *Request) (int32, int64, int64) {
+	w := &sinkWriter{mem: r.Dst.Mem, w: r.Dst.Writer}
+	var written int64
+
+	switch r.Mode {
+	case ModeHKDF:
+		prk := hkdfExtract(r.Key, r.Salt)
+		buf, err := hkdfExpand(prk, r.Info, int(r.OutLen))
+		zeroizeBytes(prk[:])
+		if err != nil {
+			return CodeArg, 0, 0
+		}
+		ok := w.write(buf)
+		zeroizeBytes(buf)
+		if !ok {
+			return w.err, 0, w.written
+		}
+		written = w.written
+
+	case ModePBKDF2:
+		buf, err := pbkdf2Derive(r.Key, r.Salt, int(r.Iterations), int(r.OutLen))
+		if err != nil {
+			return CodeArg, 0, 0
+		}
+		ok := w.write(buf)
+		zeroizeBytes(buf)
+		if !ok {
+			return w.err, 0, w.written
+		}
+		written = w.written
+
+	case ModeDerive:
+		input := make([]byte, len(r.Info)+1+len(r.Src.Mem))
+		copy(input, r.Info)
+		input[len(r.Info)] = 0x00
+		copy(input[len(r.Info)+1:], r.Src.Mem)
+		baseKey := sumDigest(input)
+		zeroizeBytes(input)
+
+		if r.OutLen <= hashSize {
+			if !w.write(baseKey[:r.OutLen]) {
+				zeroizeBytes(baseKey[:])
+				return w.err, int64(len(r.Src.Mem)), 0
+			}
+		} else {
+			c, _ := newCipher(baseKey[:])
+			var ctr [blockSize]byte
+			zeros := make([]byte, kProcChunk)
+			buf := make([]byte, kProcChunk)
+			ok := true
+			for done := int64(0); done < r.OutLen; {
+				n := r.OutLen - done
+				if n > int64(len(buf)) {
+					n = int64(len(buf))
+				}
+				// 偏移随已生成字节数推进，超过一个分块（1MB）时不会回到同一段密钥流
+				ctrCryptAt(c, &ctr, done, zeros[:n], buf[:n])
+				if !w.write(buf[:n]) {
+					ok = false
+					break
+				}
+				done += n
+			}
+			c.Zeroize()
+			zeroizeBytes(zeros)
+			zeroizeBytes(buf)
+			if !ok {
+				zeroizeBytes(baseKey[:])
+				return w.err, int64(len(r.Src.Mem)), w.written
+			}
+		}
+		zeroizeBytes(baseKey[:])
+		written = w.written
+
+	default:
+		return CodeArg, 0, 0
+	}
+
+	return CodeOK, int64(len(r.Src.Mem)), written
+}
+
+// executeRandom 执行随机数或健康检测
+func executeRandom(r *Request) (int32, int64, int64) {
+	if r.Mode == ModeRandomHealth {
+		kat, continuous, detail := runHealthTest()
+		dst := r.Dst.Mem
+		n := copy(dst, detail)
+		if n < len(dst) {
+			dst[n] = 0
+		}
+		var processed int64
+		if kat {
+			processed |= 1
+		}
+		if continuous {
+			processed |= 2
+		}
+		return CodeOK, processed, 0
+	}
+
+	length := r.OutLen
+	if r.Mode == ModeRandomNonce {
+		length = nonceSize
+	}
 	if length <= 0 {
-		return nil
+		return CodeOK, 0, 0
 	}
 
-	// 构建 context + 0x00 + keyMaterial
-	input := make([]byte, len(context)+1+len(keyMaterial))
-	copy(input, context)
-	input[len(context)] = 0x00
-	copy(input[len(context)+1:], keyMaterial)
-
-	// 计算基础哈希作为派生密钥的根密钥
-	baseKey := Sum(input)
-
-	if length <= hashSize {
-		// 如果请求长度 <= 32字节，直接截取哈希
-		return baseKey[:length]
+	if r.Dst.Mem != nil {
+		if int64(len(r.Dst.Mem)) < length {
+			return CodeBuffer, 0, 0
+		}
+		for done := int64(0); done < length; {
+			n := length - done
+			if n > kProcChunk {
+				n = kProcChunk
+			}
+			if err := randomFillInto(r.Dst.Mem[done : done+n]); err != nil {
+				return CodeIO, done, done
+			}
+			done += n
+		}
+		return CodeOK, length, length
 	}
 
-	// 需要扩展：用CTR模式对零块加密生成更多密钥材料
-	// 使用零nonce（确定性扩展）
-	nonce := make([]byte, NonceSize)
-	result, err := CTREncrypt(baseKey[:], nonce, make([]byte, length))
-	if err != nil {
-		// 安全降级：返回零值
-		return make([]byte, length)
+	w := &sinkWriter{w: r.Dst.Writer}
+	buf := make([]byte, kProcChunk)
+	for done := int64(0); done < length; {
+		n := length - done
+		if n > int64(len(buf)) {
+			n = int64(len(buf))
+		}
+		if err := randomFillInto(buf[:n]); err != nil {
+			zeroizeBytes(buf)
+			return CodeIO, done, w.written
+		}
+		if !w.write(buf[:n]) {
+			zeroizeBytes(buf)
+			return w.err, done, w.written
+		}
+		done += n
 	}
-	return result
+	zeroizeBytes(buf)
+	return CodeOK, length, w.written
+}
+
+// executeRequest 按算法分发一次完整执行，内存与内存之间走零拷贝直通
+func executeRequest(r *Request) (int32, int64, int64) {
+	switch r.Alg {
+	case AlgBlock:
+		c, _ := newCipher(r.Key)
+		var out [blockSize]byte
+		if r.Mode == ModeEncrypt {
+			c.Encrypt(out[:], r.Src.Mem)
+		} else {
+			c.Decrypt(out[:], r.Src.Mem)
+		}
+		c.Zeroize()
+		w := &sinkWriter{mem: r.Dst.Mem, w: r.Dst.Writer}
+		if !w.write(out[:]) {
+			return w.err, blockSize, w.written
+		}
+		return CodeOK, blockSize, w.written
+
+	case AlgCTR:
+		if r.Src.Mem != nil && r.Dst.Mem != nil {
+			if len(r.Dst.Mem) < len(r.Src.Mem) {
+				return CodeBuffer, 0, 0
+			}
+			c, _ := newCipher(r.Key)
+			var counter [blockSize]byte
+			copy(counter[:ctrCounterSize], r.IV)
+			ctrCryptAt(c, &counter, r.Offset, r.Src.Mem, r.Dst.Mem)
+			c.Zeroize()
+			n := int64(len(r.Src.Mem))
+			return CodeOK, n, n
+		}
+		proc := newCtrProc(r)
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgCBC:
+		if r.Src.Mem != nil && r.Dst.Mem != nil {
+			c, _ := newCipher(r.Key)
+			n := len(r.Src.Mem)
+			if r.Mode == ModeEncrypt {
+				need := (n/blockSize + 1) * blockSize
+				if len(r.Dst.Mem) < need {
+					c.Zeroize()
+					return CodeBuffer, 0, 0
+				}
+				outLen := cbcEncryptInto(c, r.IV, r.Dst.Mem, r.Src.Mem)
+				c.Zeroize()
+				return CodeOK, int64(n), int64(outLen)
+			}
+			if len(r.Dst.Mem) < n {
+				c.Zeroize()
+				return CodeBuffer, 0, 0
+			}
+			plainLen, err := cbcDecryptBulk(c, r.IV, r.Dst.Mem, r.Src.Mem)
+			c.Zeroize()
+			if err != nil {
+				return CodeData, int64(n), 0
+			}
+			return CodeOK, int64(n), int64(plainLen)
+		}
+		var proc streamProc
+		if r.Mode == ModeEncrypt {
+			proc = newCbcEncProc(r)
+		} else {
+			proc = newCbcDecProc(r)
+		}
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgXTS:
+		encrypt := r.Mode == ModeEncrypt
+		if r.Src.Mem != nil && r.Dst.Mem != nil {
+			n := len(r.Src.Mem)
+			if n < blockSize {
+				return CodeArg, 0, 0
+			}
+			if len(r.Dst.Mem) < n {
+				return CodeBuffer, 0, 0
+			}
+			c1, _ := newCipher(r.Key)
+			c2, _ := newCipher(r.Key2)
+			xtsProcessInto(c1, c2, r.Dst.Mem, r.Src.Mem, r.Sector, encrypt)
+			c1.Zeroize()
+			c2.Zeroize()
+			return CodeOK, int64(n), int64(n)
+		}
+		proc := newXtsProc(r)
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgAEAD:
+		return executeAEAD(r)
+
+	case AlgHash:
+		if r.Src.Mem != nil {
+			d := sumDigest(r.Src.Mem)
+			w := &sinkWriter{mem: r.Dst.Mem, w: r.Dst.Writer}
+			if !w.write(d[:]) {
+				return w.err, int64(len(r.Src.Mem)), w.written
+			}
+			return CodeOK, int64(len(r.Src.Mem)), w.written
+		}
+		proc := newHashProc(r)
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgXOF:
+		proc := newXofProc(r)
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgMAC:
+		if r.Src.Mem != nil {
+			d := computeHMAC(r.Key, r.Src.Mem)
+			w := &sinkWriter{mem: r.Dst.Mem, w: r.Dst.Writer}
+			if !w.write(d[:]) {
+				return w.err, int64(len(r.Src.Mem)), w.written
+			}
+			return CodeOK, int64(len(r.Src.Mem)), w.written
+		}
+		proc := newMacProc(r)
+		code, processed, written := runProc(proc, r)
+		proc.close()
+		return code, processed, written
+
+	case AlgKDF:
+		return executeKDF(r)
+
+	case AlgRandom:
+		return executeRandom(r)
+	}
+	return CodeArg, 0, 0
+}
+
+// executeAEAD AEAD 的内存直通与流式两条路径
+func executeAEAD(r *Request) (int32, int64, int64) {
+	seal := r.Mode == ModeSeal
+	if r.Src.Mem != nil && r.Dst.Mem != nil {
+		n := int64(len(r.Src.Mem))
+		encKey, macKey, _ := deriveAEADKeys(r.Key, r.IV)
+		c, _ := newCipher(encKey)
+
+		if seal {
+			need := n
+			if r.OutTag == nil {
+				need += tagSize
+			}
+			if int64(len(r.Dst.Mem)) < need {
+				c.Zeroize()
+				zeroizeBytes(encKey)
+				zeroizeBytes(macKey)
+				return CodeBuffer, 0, 0
+			}
+			var counter [blockSize]byte
+			copy(counter[:ctrCounterSize], r.IV)
+			ctrCryptAt(c, &counter, r.Offset, r.Src.Mem, r.Dst.Mem[:n])
+			tag := aeadComputeTag(macKey, r.AD, r.Dst.Mem[:n])
+			if r.OutTag != nil {
+				copy(r.OutTag, tag[:])
+			} else {
+				copy(r.Dst.Mem[n:], tag[:])
+			}
+			c.Zeroize()
+			zeroizeBytes(encKey)
+			zeroizeBytes(macKey)
+			return CodeOK, n, need
+		}
+
+		tagPtr := r.Tag
+		ctLen := n
+		if tagPtr == nil {
+			ctLen = n - tagSize
+			tagPtr = r.Src.Mem[ctLen:]
+		}
+		if int64(len(r.Dst.Mem)) < ctLen {
+			c.Zeroize()
+			zeroizeBytes(encKey)
+			zeroizeBytes(macKey)
+			return CodeBuffer, 0, 0
+		}
+		actual := aeadComputeTag(macKey, r.AD, r.Src.Mem[:ctLen])
+		if subtle.ConstantTimeCompare(actual[:], tagPtr[:tagSize]) != 1 {
+			c.Zeroize()
+			zeroizeBytes(encKey)
+			zeroizeBytes(macKey)
+			return CodeAuthFail, 0, 0
+		}
+		var counter [blockSize]byte
+		copy(counter[:ctrCounterSize], r.IV)
+		ctrCryptAt(c, &counter, r.Offset, r.Src.Mem[:ctLen], r.Dst.Mem[:ctLen])
+		c.Zeroize()
+		zeroizeBytes(encKey)
+		zeroizeBytes(macKey)
+		return CodeOK, ctLen, ctLen
+	}
+
+	var proc streamProc
+	if seal {
+		proc = newAeadSealProc(r)
+	} else if r.Tag == nil {
+		// 内存输入但输出走 Writer 时，标签仍在输入尾部
+		ctLen := len(r.Src.Mem) - tagSize
+		rr := *r
+		rr.Tag = r.Src.Mem[ctLen:]
+		rr.Src.Mem = r.Src.Mem[:ctLen]
+		proc = newAeadOpenProc(&rr)
+		code, processed, written := runProc(proc, &rr)
+		proc.close()
+		return code, processed, written
+	} else {
+		proc = newAeadOpenProc(r)
+	}
+	code, processed, written := runProc(proc, r)
+	proc.close()
+	return code, processed, written
+}
+
+// Execute 执行一次完整请求
+func Execute(req *Request) Result {
+	if req == nil {
+		return Result{Code: CodeArg}
+	}
+	if v := validateRequest(req, true); v != CodeOK {
+		return Result{Code: v}
+	}
+	code, processed, written := executeRequest(req)
+	if req.Dst.OutLen != nil {
+		*req.Dst.OutLen = written
+	}
+	return Result{Code: code, Processed: processed, Written: written}
+}
+
+// Begin 创建增量上下文
+func Begin(req *Request) (*Ctx, int32) {
+	if req == nil {
+		return nil, CodeArg
+	}
+	if v := validateRequest(req, false); v != CodeOK {
+		return nil, v
+	}
+	// 流式模式下标签必须单独给，密文尾部定位不了
+	if req.Alg == AlgAEAD && req.Mode == ModeOpen && req.Tag == nil {
+		return nil, CodeArg
+	}
+	proc, code := createProc(req)
+	if code != CodeOK {
+		return nil, code
+	}
+	return &Ctx{proc: proc, alg: req.Alg, outLen: req.Dst.OutLen}, CodeOK
+}
+
+// Update 喂入一段输入
+func (c *Ctx) Update(src Source) Result {
+	if c == nil {
+		return Result{Code: CodeArg}
+	}
+	if c.finished || c.failed {
+		return Result{Code: CodeState, Processed: c.processed}
+	}
+	if src.Mem == nil && src.Reader == nil {
+		return Result{Code: CodeArg, Processed: c.processed}
+	}
+
+	// 内存输入直接交给处理器，不再经过中间缓冲
+	if src.Mem != nil {
+		if len(src.Mem) > 0 && !c.proc.update(src.Mem) {
+			c.failed = true
+			return Result{Code: c.proc.failCode(), Processed: c.processed, Written: c.proc.written()}
+		}
+		c.processed += int64(len(src.Mem))
+		return Result{Code: CodeOK, Processed: c.processed, Written: c.proc.written()}
+	}
+
+	sr := sourceReader{}
+	sr.init(src)
+	bufPtr := streamBufPool.Get().(*[]byte)
+	defer streamBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		n, eof, ok := sr.read(buf)
+		if !ok {
+			c.failed = true
+			return Result{Code: CodeIO, Processed: c.processed, Written: c.proc.written()}
+		}
+		if n > 0 {
+			if !c.proc.update(buf[:n]) {
+				c.failed = true
+				return Result{Code: c.proc.failCode(), Processed: c.processed, Written: c.proc.written()}
+			}
+			c.processed += int64(n)
+		}
+		if eof {
+			break
+		}
+	}
+	return Result{Code: CodeOK, Processed: c.processed, Written: c.proc.written()}
+}
+
+// Finish 收尾并写出结果，Processed 是最终输出字节数
+func (c *Ctx) Finish() Result {
+	if c == nil {
+		return Result{Code: CodeArg}
+	}
+	if c.finished || c.failed {
+		return Result{Code: CodeState, Processed: c.processed}
+	}
+	code := c.proc.finish()
+	c.finished = true
+	written := c.proc.written()
+	if c.outLen != nil {
+		*c.outLen = written
+	}
+	return Result{Code: code, Processed: written, Written: written}
+}
+
+// Close 释放上下文
+func (c *Ctx) Close() {
+	if c == nil {
+		return
+	}
+	if c.proc != nil {
+		c.proc.close()
+		c.proc = nil
+	}
+	c.finished = true
 }

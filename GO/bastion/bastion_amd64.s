@@ -1,4 +1,4 @@
-// amd64 SIMD 批量加密：SSE2 一次 4 块，寄存器布局 r_k = [N 块的同一个 s_k]
+// amd64 SIMD 批量加密：SSE2 一次 4 块，另含 AVX2 一次 8 块；寄存器布局 r_k = [N 块的同一个 s_k]
 // 汇编函数只使用 caller-saved 寄存器（AX/CX/DX/SI/DI/R8-R11），避免保存/恢复开销
 // 指令名采用 plan9 助记符：PSRLL/PSLLL=32 位移位，PUNPCKLLQ/HLQ=解包低/高 32 位
 
@@ -106,9 +106,8 @@
 	ROTR32_SSE(r3, 27, X8, X9); \
 	MOVOU X8, r3
 
-// detectSIMD 返回 1=SSE2，2=AVX2（amd64 必然有 SSE2）
-// 检测流程：CPUID(1) 的 OSXSAVE+AVX 位 → XGETBV 确认 XCR0 已启用 XMM/YMM 保存 → CPUID(7,0) 的 AVX2 位
-// XCR0 检查不能省：OSXSAVE=1 只代表 CPU 支持，OS 没启用 YMM 状态保存时直接跑 YMM 指令会触发 #UD 崩溃
+// detectSIMD 返回 1=SSE2，2=AVX2（amd64 必然有 SSE2）：CPUID 查 OSXSAVE+AVX/AVX2 位，XGETBV 确认 XCR0 启用
+// XCR0 检查不能省：OS 没启用 YMM 状态保存时直接跑 YMM 指令会触发 #UD 崩溃
 TEXT ·detectSIMD(SB), NOSPLIT, $8-8
 	MOVQ BX, 0(SP)                  // CPUID 会破坏 EBX，先存栈
 	MOVL $1, AX
@@ -139,8 +138,7 @@ sse2_only:
 	MOVQ AX, ret+0(FP)
 	RET
 
-// asmEncryptBlocks4CTR SSE2 一次加密 blocks 块（4 的整数倍）
-// 参数：keys(0) rounds(8) counter(16) in(24) out(32) blocks(40)，共 48 字节参数区
+// asmEncryptBlocks4CTR SSE2 一次加密 blocks 块（4 的整数倍）；参数 keys(0) rounds(8) counter(16) in(24) out(32) blocks(40)
 // 栈：0(SP)=rounds，8(SP)=4+4*rounds（AddRoundKey 结束偏移），16..64(SP)=nonce 广播后的 X0-X5
 TEXT ·asmEncryptBlocks4CTR(SB), NOSPLIT, $112-48
 	MOVQ keys+0(FP), AX         // AX = roundKeys 基址
@@ -428,8 +426,7 @@ round_done:
 done:
 	RET
 
-// ============ AVX2 8 块批量加密 ============
-// 与 SSE2 版同构：8 个 YMM 状态字各存 8 块的同一个 s_k，一次 8 块
+// ============ AVX2 8 块批量加密：与 SSE2 版同构，8 个 YMM 状态字各存 8 块的同一个 s_k ============
 // 指令用 Intel 风格 VEX 助记符；GPR 仍只用 caller-saved（AX/CX/DX/SI/DI/R8-R11）
 
 // rotr32_avx(x, R) = (x >> R) | (x << (32-R))
@@ -532,8 +529,7 @@ done:
 	ROTR32_AVX(r3, 27, Y12, Y13); \
 	VMOVDQA Y12, r3
 
-// asmEncryptBlocks8CTR AVX2 一次加密 blocks 块（8 的整数倍）
-// 参数：keys(0) rounds(8) counter(16) in(24) out(32) blocks(40)，共 48 字节参数区
+// asmEncryptBlocks8CTR AVX2 一次加密 blocks 块（8 的整数倍）；参数 keys(0) rounds(8) counter(16) in(24) out(32) blocks(40)
 // 栈：0(SP)=8 个计数器低 32 位，32(SP)=高 32 位，64(SP)=rounds，72(SP)=4+4*rounds
 TEXT ·asmEncryptBlocks8CTR(SB), NOSPLIT, $96-48
 	MOVQ keys+0(FP), AX
@@ -709,9 +705,8 @@ round8_done:
 	VPUNPCKHQDQ Y10, Y8, Y5
 	VPUNPCKLQDQ Y11, Y9, Y6
 	VPUNPCKHQDQ Y11, Y9, Y7
-	// ks0..ks7：每块完整 32 字节
-	// plan9 的 VPERM2I128 第一操作数充当 b：0x20 → [a.low,b.low]，0x31 → [a.high,b.high]
-	// 这里 a=Yu(前16B)，b=Yv(后16B)，故写 Yv 在前
+	// ks0..ks7：每块完整 32 字节；plan9 的 VPERM2I128 第一操作数充当 b（0x20 → [a.low,b.low]，0x31 → [a.high,b.high]）
+	// a=Yu(前16B)，b=Yv(后16B)，故写 Yv 在前
 	VPERM2I128 $0x20, Y4, Y0, Y8
 	VPERM2I128 $0x31, Y4, Y0, Y9
 	VPERM2I128 $0x20, Y5, Y1, Y10
@@ -930,8 +925,48 @@ done8:
 	PSHUFD $0, X8, X8; \
 	PXOR X8, r7
 
-// asmEncryptBlocks4FromInput SSE2 从输入加载 4 块批量加密（XTS 加密用）
-// 参数：keys(0) rounds(8) in(16) out(24) blocks(32)，共 40 字节参数区
+// 4 链轮密钥：AX 指向 rkT 当前字组，每个字 4 条链连续存放，共 16 字节
+// 一次加完 8 个字后 AX 前进 128 字节，正好指向下一组
+#define ADDKEY8_4X_SSE(r0,r1,r2,r3,r4,r5,r6,r7) \
+	MOVOU 0(AX), X8; \
+	PXOR X8, r0; \
+	MOVOU 16(AX), X8; \
+	PXOR X8, r1; \
+	MOVOU 32(AX), X8; \
+	PXOR X8, r2; \
+	MOVOU 48(AX), X8; \
+	PXOR X8, r3; \
+	MOVOU 64(AX), X8; \
+	PXOR X8, r4; \
+	MOVOU 80(AX), X8; \
+	PXOR X8, r5; \
+	MOVOU 96(AX), X8; \
+	PXOR X8, r6; \
+	MOVOU 112(AX), X8; \
+	PXOR X8, r7; \
+	ADDQ $128, AX
+
+// 4 链哈希轮注入：与 ADDKEY8_4X_SSE 同布局，但白化字复合注入用模加
+#define ADDINJ8_4X_SSE(r0,r1,r2,r3,r4,r5,r6,r7) \
+	MOVOU 0(AX), X8; \
+	PADDL X8, r0; \
+	MOVOU 16(AX), X8; \
+	PADDL X8, r1; \
+	MOVOU 32(AX), X8; \
+	PADDL X8, r2; \
+	MOVOU 48(AX), X8; \
+	PADDL X8, r3; \
+	MOVOU 64(AX), X8; \
+	PADDL X8, r4; \
+	MOVOU 80(AX), X8; \
+	PADDL X8, r5; \
+	MOVOU 96(AX), X8; \
+	PADDL X8, r6; \
+	MOVOU 112(AX), X8; \
+	PADDL X8, r7; \
+	ADDQ $128, AX
+
+// asmEncryptBlocks4FromInput SSE2 从输入加载 4 块批量加密（XTS 加密用）；参数 keys(0) rounds(8) in(16) out(24) blocks(32)
 // 栈：0(SP)=rounds，8(SP)=4+4*rounds
 TEXT ·asmEncryptBlocks4FromInput(SB), NOSPLIT, $16-40
 	MOVQ keys+0(FP), AX
@@ -1099,4 +1134,418 @@ after_inv:
 	ADDQ $4, R9
 	JMP  loop_dec_in
 done_dec_in:
+	RET
+
+// asmHashCompress4x SSE2 4 条独立链哈希压缩；参数 injLo(0) injHi(8) states(16) seal(24) feed(32) last(40)
+// injLo 是 9 组注入材料（输入白化 + 前 8 轮），injHi 对应后 8 轮，每组 8 字 × 4 链 = 128 字节
+// AX=当前注入表位置 DX=后半注入表 SI=状态 DI=封口常数 CX=前馈常数 R10=轮号 R11=轮数上限
+TEXT ·asmHashCompress4x(SB), NOSPLIT, $0-48
+	MOVQ injLo+0(FP), AX
+	MOVQ injHi+8(FP), DX
+	MOVQ states+16(FP), SI
+	MOVQ seal+24(FP), DI
+	MOVQ feed+32(FP), CX
+	MOVQ last+40(FP), R11
+
+	MOVOU 0(SI), X0
+	MOVOU 16(SI), X1
+	MOVOU 32(SI), X2
+	MOVOU 48(SI), X3
+	MOVOU 64(SI), X4
+	MOVOU 80(SI), X5
+	MOVOU 96(SI), X6
+	MOVOU 112(SI), X7
+
+	// 末块封口常数加进待加密的链值
+	TESTQ R11, R11
+	JZ    hash_seal_done
+	MOVOU 0(DI), X8
+	PADDL X8, X0
+	MOVOU 16(DI), X8
+	PADDL X8, X1
+	MOVOU 32(DI), X8
+	PADDL X8, X2
+	MOVOU 48(DI), X8
+	PADDL X8, X3
+	MOVOU 64(DI), X8
+	PADDL X8, X4
+	MOVOU 80(DI), X8
+	PADDL X8, X5
+	MOVOU 96(DI), X8
+	PADDL X8, X6
+	MOVOU 112(DI), X8
+	PADDL X8, X7
+hash_seal_done:
+
+	// 输入白化（注入材料第 0 组）
+	ADDKEY8_4X_SSE(X0, X1, X2, X3, X4, X5, X6, X7)
+
+	XORQ R10, R10
+	MOVQ $16, R11
+hash_round:
+	CMPQ R10, R11
+	JGE  hash_round_done
+	// 第 8 轮起换后半密钥的注入表（跳过该表第 0 组）
+	CMPQ R10, $8
+	JNE  hash_keep_table
+	LEAQ 128(DX), AX
+hash_keep_table:
+	TESTQ $1, R10
+	JZ    hash_gmix
+	HMIX_SSE(X0, X1, X2, X3, X4, X5, X6, X7)
+	JMP   hash_after_mix
+hash_gmix:
+	GMIX_SSE(X0, X1, X2, X3, X4, X5, X6, X7)
+hash_after_mix:
+	// ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
+	MOVOU X0, X8
+	MOVOU X2, X0
+	MOVOU X7, X2
+	MOVOU X1, X7
+	MOVOU X5, X1
+	MOVOU X4, X5
+	MOVOU X3, X4
+	MOVOU X6, X3
+	MOVOU X8, X6
+	// 白化字与轮常数复合注入（第 r+1 组，模加）
+	ADDINJ8_4X_SSE(X0, X1, X2, X3, X4, X5, X6, X7)
+	INCQ R10
+	JMP  hash_round
+hash_round_done:
+
+	// 前馈：加密结果与（旧链值 + 前馈常数）异或
+	MOVOU 0(SI), X8
+	MOVOU 0(CX), X9
+	PADDL X9, X8
+	PXOR X8, X0
+	MOVOU 16(SI), X8
+	MOVOU 16(CX), X9
+	PADDL X9, X8
+	PXOR X8, X1
+	MOVOU 32(SI), X8
+	MOVOU 32(CX), X9
+	PADDL X9, X8
+	PXOR X8, X2
+	MOVOU 48(SI), X8
+	MOVOU 48(CX), X9
+	PADDL X9, X8
+	PXOR X8, X3
+	MOVOU 64(SI), X8
+	MOVOU 64(CX), X9
+	PADDL X9, X8
+	PXOR X8, X4
+	MOVOU 80(SI), X8
+	MOVOU 80(CX), X9
+	PADDL X9, X8
+	PXOR X8, X5
+	MOVOU 96(SI), X8
+	MOVOU 96(CX), X9
+	PADDL X9, X8
+	PXOR X8, X6
+	MOVOU 112(SI), X8
+	MOVOU 112(CX), X9
+	PADDL X9, X8
+	PXOR X8, X7
+
+	MOVOU X0, 0(SI)
+	MOVOU X1, 16(SI)
+	MOVOU X2, 32(SI)
+	MOVOU X3, 48(SI)
+	MOVOU X4, 64(SI)
+	MOVOU X5, 80(SI)
+	MOVOU X6, 96(SI)
+	MOVOU X7, 112(SI)
+	RET
+
+// asmHashInjBuild4x SSE2 构建哈希注入材料：9 组（输入白化 + 8 轮），每组 8 字 × 4 链的 MOVOU
+// inj[r+1][j] = wT[(stride*r+j)&7] XOR 广播(roundConsts[roundBase+r][j])，inj[0][j] = wT[j]
+// 参数：wT(0) roundConsts(8) inj(16) stride(24) roundBase(32)；AX=wT CX=轮常数表 DX=inj 输出位置
+// R8=当前组源字下标 R9=轮号 R10=组号 R11=临时；stride/roundBase 每轮从参数区重载，不常驻寄存器
+TEXT ·asmHashInjBuild4x(SB), NOSPLIT, $0-40
+	MOVQ wT+0(FP), AX
+	MOVQ roundConsts+8(FP), CX
+	MOVQ inj+16(FP), DX
+
+	// 第 0 组：直接复制 wT[j]
+	MOVOU 0(AX), X0
+	MOVOU 16(AX), X1
+	MOVOU 32(AX), X2
+	MOVOU 48(AX), X3
+	MOVOU 64(AX), X4
+	MOVOU 80(AX), X5
+	MOVOU 96(AX), X6
+	MOVOU 112(AX), X7
+	MOVOU X0, 0(DX)
+	MOVOU X1, 16(DX)
+	MOVOU X2, 32(DX)
+	MOVOU X3, 48(DX)
+	MOVOU X4, 64(DX)
+	MOVOU X5, 80(DX)
+	MOVOU X6, 96(DX)
+	MOVOU X7, 112(DX)
+	ADDQ $128, DX
+
+	// 8 轮 × 8 组：inj[(r+1)*8+j] = wT[(stride*r+j)&7] ^ broadcast(roundConsts[(roundBase+r)*8+j])
+	MOVQ $0, R9
+inj_round:
+	CMPQ R9, $8
+	JGE inj_round_done
+	MOVQ R9, R8
+	MOVQ stride+24(FP), R11
+	IMULQ R11, R8             // R8 = stride*r
+	MOVQ $0, R10
+inj_word:
+	MOVQ R8, R11
+	ANDQ $7, R11              // R11 = (stride*r+j)&7
+	SHLQ $1, R11              // 字下标 ×2，配合 *8 缩放 = 每 16 字节一组
+	MOVOU (AX)(R11*8), X0     // wT[(stride*r+j)&7]，每组 16 字节
+	// 广播轮常数 roundConsts[(roundBase+r)*8+j]：32 位标量载入后全 lane 复制
+	MOVQ roundBase+32(FP), R11
+	ADDQ R9, R11
+	SHLQ $3, R11              // (roundBase+r)*8
+	ADDQ R10, R11             // + j
+	MOVL (CX)(R11*4), X1
+	PUNPCKLLQ X1, X1          // [c, c, 0, 0]
+	PUNPCKLQDQ X1, X1         // [c, c, c, c]
+	PXOR X1, X0
+	MOVOU X0, (DX)
+	ADDQ $16, DX
+	INCQ R8
+	INCQ R10
+	CMPQ R10, $8
+	JL   inj_word
+	INCQ R9
+	JMP  inj_round
+inj_round_done:
+	RET
+
+// asmHashCompress8x AVX2 8 条独立链哈希压缩；参数 wLo(0) wHi(8) roundConsts(16) states(24) seal(32) feed(40) last(48)
+// 注入材料不预生成整表：轮内直接加载两半白化字行、广播轮常数，寄存器内复合
+// AX=当前密钥表 CX=轮常数表 DX=状态 SI=封口常数 R8=last R9=轮号 R10=stride*r R11=临时字下标 DI=后半白化字行/前馈常数
+// Y0-Y7 状态字（[字][8 链] 布局，每行 32 字节），Y8-Y11 临时，Y12/Y13 归宏内部；行寻址=行号×32，轮常数=(r*8+j)*4=R9*32+j*4
+TEXT ·asmHashCompress8x(SB), NOSPLIT, $0-56
+	MOVQ wLo+0(FP), AX
+	MOVQ wHi+8(FP), DI
+	MOVQ roundConsts+16(FP), CX
+	MOVQ states+24(FP), DX
+	MOVQ seal+32(FP), SI
+	MOVQ last+48(FP), R8
+
+	VMOVDQU (DX), Y0
+	VMOVDQU 32(DX), Y1
+	VMOVDQU 64(DX), Y2
+	VMOVDQU 96(DX), Y3
+	VMOVDQU 128(DX), Y4
+	VMOVDQU 160(DX), Y5
+	VMOVDQU 192(DX), Y6
+	VMOVDQU 224(DX), Y7
+
+	// 末块封口常数加进待加密的链值
+	TESTQ R8, R8
+	JZ    hash8_seal_done
+	VPBROADCASTD 0(SI), Y8
+	VPADDD Y8, Y0, Y0
+	VPBROADCASTD 4(SI), Y8
+	VPADDD Y8, Y1, Y1
+	VPBROADCASTD 8(SI), Y8
+	VPADDD Y8, Y2, Y2
+	VPBROADCASTD 12(SI), Y8
+	VPADDD Y8, Y3, Y3
+	VPBROADCASTD 16(SI), Y8
+	VPADDD Y8, Y4, Y4
+	VPBROADCASTD 20(SI), Y8
+	VPADDD Y8, Y5, Y5
+	VPBROADCASTD 24(SI), Y8
+	VPADDD Y8, Y6, Y6
+	VPBROADCASTD 28(SI), Y8
+	VPADDD Y8, Y7, Y7
+hash8_seal_done:
+
+	// 输入白化：两半白化字行现场异或，不落中间表
+	VMOVDQU (AX), Y8
+	VMOVDQU (DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y0, Y0
+	VMOVDQU 32(AX), Y8
+	VMOVDQU 32(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y1, Y1
+	VMOVDQU 64(AX), Y8
+	VMOVDQU 64(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y2, Y2
+	VMOVDQU 96(AX), Y8
+	VMOVDQU 96(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y3, Y3
+	VMOVDQU 128(AX), Y8
+	VMOVDQU 128(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y4, Y4
+	VMOVDQU 160(AX), Y8
+	VMOVDQU 160(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y5, Y5
+	VMOVDQU 192(AX), Y8
+	VMOVDQU 192(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y6, Y6
+	VMOVDQU 224(AX), Y8
+	VMOVDQU 224(DI), Y9
+	VPXOR Y9, Y8, Y8
+	VPXOR Y8, Y7, Y7
+
+	XORQ R9, R9
+hash8_round:
+	CMPQ R9, $16
+	JGE  hash8_round_done
+	TESTQ $1, R9
+	JZ    hash8_gmix
+	HMIX_AVX(Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7)
+	JMP   hash8_after_mix
+hash8_gmix:
+	GMIX_AVX(Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7)
+hash8_after_mix:
+	// ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
+	VMOVDQA Y0, Y8
+	VMOVDQA Y2, Y0
+	VMOVDQA Y7, Y2
+	VMOVDQA Y1, Y7
+	VMOVDQA Y5, Y1
+	VMOVDQA Y4, Y5
+	VMOVDQA Y3, Y4
+	VMOVDQA Y6, Y3
+	VMOVDQA Y8, Y6
+
+	// 白化字行加载 + 轮常数广播，寄存器内复合注入（第 r+1 组，模加）
+	// 后半 8 轮换 wHi 用 5r 注入序号，前半 8 轮用 wLo、3r；Y9 暂存广播常数，Y10 暂存复合注入
+	CMPQ R9, $8
+	JL   hash8_lo_key
+	MOVQ wHi+8(FP), AX
+	LEAQ (R9)(R9*4), R10   // R10 = 5r
+	JMP  hash8_key_done
+hash8_lo_key:
+	LEAQ (R9)(R9*2), R10   // R10 = 3r
+hash8_key_done:
+	MOVQ R9, R8
+	SHLQ $5, R8            // R8 = r*32，轮常数行基址（(r*8+j)*4 = r*32 + j*4）
+	MOVQ R10, R11
+	ANDQ $7, R11
+	SHLQ $5, R11           // wT 行 ×32 字节
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD (CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y0, Y0
+
+	MOVQ R10, R11
+	INCQ R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 4(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y1, Y1
+
+	MOVQ R10, R11
+	ADDQ $2, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 8(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y2, Y2
+
+	MOVQ R10, R11
+	ADDQ $3, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 12(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y3, Y3
+
+	MOVQ R10, R11
+	ADDQ $4, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 16(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y4, Y4
+
+	MOVQ R10, R11
+	ADDQ $5, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 20(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y5, Y5
+
+	MOVQ R10, R11
+	ADDQ $6, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 24(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y6, Y6
+
+	MOVQ R10, R11
+	ADDQ $7, R11
+	ANDQ $7, R11
+	SHLQ $5, R11
+	VMOVDQU (AX)(R11*1), Y10
+	VPBROADCASTD 28(CX)(R8*1), Y9
+	VPXOR Y9, Y10, Y10
+	VPADDD Y10, Y7, Y7
+
+	INCQ R9
+	JMP  hash8_round
+hash8_round_done:
+
+	// 前馈：加密结果与（旧链值 + 前馈常数）异或（旧链值还留在 states 内存里）
+	MOVQ feed+40(FP), DI
+	VMOVDQU (DX), Y8
+	VPBROADCASTD (DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y0, Y0
+	VMOVDQU 32(DX), Y8
+	VPBROADCASTD 4(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y1, Y1
+	VMOVDQU 64(DX), Y8
+	VPBROADCASTD 8(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y2, Y2
+	VMOVDQU 96(DX), Y8
+	VPBROADCASTD 12(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y3, Y3
+	VMOVDQU 128(DX), Y8
+	VPBROADCASTD 16(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y4, Y4
+	VMOVDQU 160(DX), Y8
+	VPBROADCASTD 20(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y5, Y5
+	VMOVDQU 192(DX), Y8
+	VPBROADCASTD 24(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y6, Y6
+	VMOVDQU 224(DX), Y8
+	VPBROADCASTD 28(DI), Y9
+	VPADDD Y9, Y8, Y8
+	VPXOR Y8, Y7, Y7
+
+	VMOVDQU Y0, (DX)
+	VMOVDQU Y1, 32(DX)
+	VMOVDQU Y2, 64(DX)
+	VMOVDQU Y3, 96(DX)
+	VMOVDQU Y4, 128(DX)
+	VMOVDQU Y5, 160(DX)
+	VMOVDQU Y6, 192(DX)
+	VMOVDQU Y7, 224(DX)
+	VZEROUPPER                      // 清 upper YMM，避免返回后执行 SSE 指令触发 AVX-SSE 切换惩罚
 	RET

@@ -1,0 +1,4 @@
+# 各 crate 的 cargo 构建缓存（x64 / x86 分开）
+target/
+target_x64/
+target_x86/

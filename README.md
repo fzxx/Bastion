@@ -12,7 +12,7 @@ Bastion 棱堡是基于 SPN（代换-置换网络）结构设计的 256 位分�
 ### 特性
 
 - **多种加密模式**：支持CTR 流加密、CBC（PKCS#7 填充）、XTS（磁盘加密，含密文窃取）、AEAD 认证加密
-- **高性能设计**：批量处理（4 块批量）、多核并行（64KB 以上启用，最多 8 worker）、SIMD 硬件加速
+- **高性能设计**：批量处理（4 块批量）、多核并行（64KB 以上启用，最多 8 worker）、SIMD 硬件加速（SSE2/AVX2，哈希 8 链与 AES-NI 无查表 S 盒）
 - **跨平台支持**：提供 C++、Go、JavaScript、Rust 四种语言代码
 - **丰富原语**：除分组密码外还提供哈希、HMAC、HKDF、PBKDF2、DeriveKey、XOF 可扩展输出
 
@@ -30,97 +30,211 @@ Bastion 棱堡是基于 SPN（代换-置换网络）结构设计的 256 位分�
 
 ```cpp
 #include "BastionLib/Bastion.h"
-#include <windows.h>
-#include <bcrypt.h>
 #include <cstring>
-#include <cstdlib>
 #include <vector>
 
-// 用系统安全随机源填充缓冲区（BCryptGenRandom）
-void random_bytes(uint8_t* buf, size_t len) {
-    NTSTATUS st = BCryptGenRandom(nullptr, buf, (ULONG)len,
-                                  BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    if (st != 0) abort(); // 系统随机源失败直接终止，避免用弱随机数
+// 统一入口：先填 BastionRequest，再调用 Bastion_Execute
+// structSize 必填，其余字段按算法取用；没用到的最好清零
+static BastionRequest makeRequest(int32_t alg, int32_t mode) {
+    BastionRequest r;
+    std::memset(&r, 0, sizeof(r));
+    r.structSize = sizeof(BastionRequest);
+    r.alg = alg;
+    r.mode = mode;
+    return r;
 }
 
 int main() {
-    // 准备密钥和 Nonce（调用系统密码学安全随机源生成）
+    // 准备密钥和 Nonce（用库内置密码学安全随机源生成）
     uint8_t key[32];
-    random_bytes(key, sizeof(key));
-    uint8_t nonce[Bastion::NONCE_SIZE]; // 24字节
-    random_bytes(nonce, sizeof(nonce));
+    BastionRequest rq = makeRequest(BASTION_ALG_RANDOM, BASTION_MODE_RANDOM_BYTES);
+    rq.outLen = sizeof(key);
+    rq.dst.mem = key;
+    rq.dst.memCap = sizeof(key);
+    Bastion_Execute(&rq);
+
+    uint8_t nonce[Bastion::NONCE_SIZE]; // 24 字节
+    rq = makeRequest(BASTION_ALG_RANDOM, BASTION_MODE_RANDOM_NONCE);
+    rq.dst.mem = nonce;
+    rq.dst.memCap = sizeof(nonce);
+    Bastion_Execute(&rq);
 
     // ===== 1. 分组密码 - 单块加密/解密 =====
-    uint8_t blockPlain[32] = { /* 32字节明文块 */ };
+    uint8_t blockPlain[32] = { /* 32 字节明文块 */ };
     uint8_t blockCipher[32];
-    Bastion_BlockEncrypt(blockPlain, key, 32, blockCipher);
-    uint8_t blockDecrypted[32];
-    Bastion_BlockDecrypt(blockCipher, key, 32, blockDecrypted);
+    rq = makeRequest(BASTION_ALG_BLOCK, BASTION_MODE_ENCRYPT);
+    rq.key = key; rq.keyLen = 32;
+    rq.src.mem = blockPlain; rq.src.memLen = 32;
+    rq.dst.mem = blockCipher; rq.dst.memCap = 32;
+    Bastion_Execute(&rq);
 
-    // ===== 2. CTR流加密（加解密同一操作） =====
+    uint8_t blockDecrypted[32];
+    rq.mode = BASTION_MODE_DECRYPT;
+    rq.src.mem = blockCipher;
+    rq.dst.mem = blockDecrypted;
+    Bastion_Execute(&rq);
+
+    // ===== 2. CTR 流加密（加解密同一操作） =====
     std::vector<uint8_t> data = {'H', 'e', 'l', 'l', 'o'};
     std::vector<uint8_t> ctrOut(data.size());
-    Bastion_CTRCryptBuffer(key, 32, nonce, 24, data.data(), data.size(), ctrOut.data());
-    // ctrOut为密文，再调用一次即还原明文
-    Bastion_CTRCryptBuffer(key, 32, nonce, 24, ctrOut.data(), ctrOut.size(), data.data());
+    rq = makeRequest(BASTION_ALG_CTR, BASTION_MODE_DEFAULT);
+    rq.key = key; rq.keyLen = 32;
+    rq.iv = nonce; rq.ivLen = 24;
+    rq.src.mem = data.data(); rq.src.memLen = data.size();
+    rq.dst.mem = ctrOut.data(); rq.dst.memCap = ctrOut.size();
+    Bastion_Execute(&rq);
+    // ctrOut 为密文，再调用一次即还原明文
+    rq.src.mem = ctrOut.data();
+    rq.dst.mem = data.data();
+    Bastion_Execute(&rq);
 
-    // ===== 3. CBC模式（PKCS#7填充） =====
+    // ===== 3. CBC 模式（PKCS#7 填充） =====
     uint8_t iv[32];
-    random_bytes(iv, sizeof(iv));
+    rq = makeRequest(BASTION_ALG_RANDOM, BASTION_MODE_RANDOM_BYTES);
+    rq.outLen = sizeof(iv);
+    rq.dst.mem = iv; rq.dst.memCap = sizeof(iv);
+    Bastion_Execute(&rq);
+
     std::vector<uint8_t> cbcOut(data.size() + 32);
-    int cbcOutLen = (int)cbcOut.size();
-    Bastion_CBCEncryptBuffer(key, 32, iv, 32, data.data(), data.size(), cbcOut.data(), &cbcOutLen);
+    int64_t cbcOutLen = 0;
+    rq = makeRequest(BASTION_ALG_CBC, BASTION_MODE_ENCRYPT);
+    rq.key = key; rq.keyLen = 32;
+    rq.iv = iv; rq.ivLen = 32;
+    rq.src.mem = data.data(); rq.src.memLen = data.size();
+    rq.dst.mem = cbcOut.data(); rq.dst.memCap = cbcOut.size();
+    rq.dst.outLen = &cbcOutLen;
+    Bastion_Execute(&rq);
+
     std::vector<uint8_t> cbcPlain(cbcOutLen);
-    int cbcPlainLen = (int)cbcPlain.size();
-    Bastion_CBCDecryptBuffer(key, 32, iv, 32, cbcOut.data(), cbcOutLen, cbcPlain.data(), &cbcPlainLen);
+    int64_t cbcPlainLen = 0;
+    rq.mode = BASTION_MODE_DECRYPT;
+    rq.src.mem = cbcOut.data(); rq.src.memLen = cbcOutLen;
+    rq.dst.mem = cbcPlain.data(); rq.dst.memCap = cbcPlain.size();
+    rq.dst.outLen = &cbcPlainLen;
+    Bastion_Execute(&rq);
 
-    // ===== 4. XTS模式（磁盘加密，支持密文窃取） =====
+    // ===== 4. XTS 模式（磁盘加密，支持密文窃取，数据至少一个完整块 32 字节） =====
     uint8_t key2[32];
-    random_bytes(key2, sizeof(key2));
-    std::vector<uint8_t> xtsCipher(data.size());
-    Bastion_XTSEncrypt(key, 32, key2, 32, 0, data.data(), data.size(), xtsCipher.data());
-    std::vector<uint8_t> xtsPlain(data.size());
-    Bastion_XTSDecrypt(key, 32, key2, 32, 0, xtsCipher.data(), xtsCipher.size(), xtsPlain.data());
+    rq = makeRequest(BASTION_ALG_RANDOM, BASTION_MODE_RANDOM_BYTES);
+    rq.outLen = sizeof(key2);
+    rq.dst.mem = key2; rq.dst.memCap = sizeof(key2);
+    Bastion_Execute(&rq);
 
-    // ===== 5. AEAD认证加密（输出 ciphertext || tag） =====
+    std::vector<uint8_t> sectorData(64);   // 模拟一个 64 字节扇区
+    std::vector<uint8_t> xtsCipher(sectorData.size());
+    rq = makeRequest(BASTION_ALG_XTS, BASTION_MODE_ENCRYPT);
+    rq.key = key; rq.keyLen = 32;
+    rq.key2 = key2; rq.key2Len = 32;
+    rq.sector = 0;
+    rq.src.mem = sectorData.data(); rq.src.memLen = sectorData.size();
+    rq.dst.mem = xtsCipher.data(); rq.dst.memCap = xtsCipher.size();
+    if (Bastion_Execute(&rq).code != 0) return 1;
+
+    std::vector<uint8_t> xtsPlain(sectorData.size());
+    rq.mode = BASTION_MODE_DECRYPT;
+    rq.src.mem = xtsCipher.data();
+    rq.dst.mem = xtsPlain.data();
+    if (Bastion_Execute(&rq).code != 0) return 1;
+
+    // ===== 5. AEAD 认证加密（默认输出 ciphertext || tag） =====
     const uint8_t ad[] = "additional-data";
-    uint8_t aeadOut[256];
-    int aeadOutLen = sizeof(aeadOut);
-    Bastion_AEADSeal(key, 32, nonce, 24, ad, sizeof(ad) - 1,
-                     data.data(), data.size(), aeadOut, &aeadOutLen);
-    uint8_t aeadPlain[256];
-    int aeadPlainLen = sizeof(aeadPlain);
-    Bastion_AEADOpen(key, 32, nonce, 24, ad, sizeof(ad) - 1,
-                     aeadOut, aeadOutLen, aeadPlain, &aeadPlainLen);
+    std::vector<uint8_t> aeadOut(data.size() + Bastion::TAG_SIZE);
+    rq = makeRequest(BASTION_ALG_AEAD, BASTION_MODE_SEAL);
+    rq.key = key; rq.keyLen = 32;
+    rq.iv = nonce; rq.ivLen = 24;
+    rq.ad = ad; rq.adLen = sizeof(ad) - 1;
+    rq.src.mem = data.data(); rq.src.memLen = data.size();
+    rq.dst.mem = aeadOut.data(); rq.dst.memCap = aeadOut.size();
+    Bastion_Execute(&rq);
+
+    std::vector<uint8_t> aeadPlain(data.size());
+    rq.mode = BASTION_MODE_OPEN;
+    rq.src.mem = aeadOut.data(); rq.src.memLen = aeadOut.size();
+    rq.dst.mem = aeadPlain.data(); rq.dst.memCap = aeadPlain.size();
+    if (Bastion_Execute(&rq).code != 0) return 1;   // 1 表示标签不匹配
 
     // ===== 6. HASH =====
     const char* message = "Hello, Bastion!";
     uint8_t hash[32];
-    Bastion_Hash((const uint8_t*)message, strlen(message), hash);
+    rq = makeRequest(BASTION_ALG_HASH, BASTION_MODE_DEFAULT);
+    rq.src.mem = (const uint8_t*)message; rq.src.memLen = strlen(message);
+    rq.dst.mem = hash; rq.dst.memCap = sizeof(hash);
+    Bastion_Execute(&rq);
 
-    // ===== 7. HMAC =====
+    // ===== 7. XOF 可扩展输出 =====
+    uint8_t xofOut[64];                       // 输出长度自定
+    rq = makeRequest(BASTION_ALG_XOF, BASTION_MODE_DEFAULT);
+    rq.src.mem = (const uint8_t*)message; rq.src.memLen = strlen(message);
+    rq.outLen = sizeof(xofOut);
+    rq.offset = 0;                            // 可选：从输出流的指定偏移开始取
+    rq.dst.mem = xofOut; rq.dst.memCap = sizeof(xofOut);
+    Bastion_Execute(&rq);
+
+    // ===== 8. HMAC =====
     uint8_t hmacKey[] = "secret-key";
     uint8_t hmacOut[32];
-    Bastion_HMAC(hmacKey, sizeof(hmacKey) - 1,
-                 (const uint8_t*)message, strlen(message), hmacOut);
+    rq = makeRequest(BASTION_ALG_MAC, BASTION_MODE_DEFAULT);
+    rq.key = hmacKey; rq.keyLen = sizeof(hmacKey) - 1;
+    rq.src.mem = (const uint8_t*)message; rq.src.memLen = strlen(message);
+    rq.dst.mem = hmacOut; rq.dst.memCap = sizeof(hmacOut);
+    Bastion_Execute(&rq);
 
-    // ===== 8. HKDF密钥派生 =====
+    // ===== 8. HKDF 密钥派生 =====
     uint8_t salt[32] = { /* 盐值 */ };
     uint8_t info[] = "my-app";
     uint8_t derivedKey[32];
-    Bastion_HKDF(key, 32, salt, 32, info, sizeof(info) - 1, 32, derivedKey);
+    rq = makeRequest(BASTION_ALG_KDF, BASTION_MODE_HKDF);
+    rq.key = key; rq.keyLen = 32;
+    rq.salt = salt; rq.saltLen = sizeof(salt);
+    rq.info = info; rq.infoLen = sizeof(info) - 1;
+    rq.outLen = sizeof(derivedKey);
+    rq.dst.mem = derivedKey; rq.dst.memCap = sizeof(derivedKey);
+    Bastion_Execute(&rq);
 
-    // ===== 9. PBKDF2密钥派生 =====
+    // ===== 9. PBKDF2 密钥派生 =====
     const char* password = "user-password";
     uint8_t pbkdf2Salt[] = "random-salt";
     uint8_t keyFromPassword[32];
-    Bastion_PBKDF2((const uint8_t*)password, strlen(password),
-                   pbkdf2Salt, sizeof(pbkdf2Salt) - 1,
-                   10000, 32, keyFromPassword);
+    rq = makeRequest(BASTION_ALG_KDF, BASTION_MODE_PBKDF2);
+    rq.key = (const uint8_t*)password; rq.keyLen = strlen(password);
+    rq.salt = pbkdf2Salt; rq.saltLen = sizeof(pbkdf2Salt) - 1;
+    rq.iterations = 10000;
+    rq.outLen = sizeof(keyFromPassword);
+    rq.dst.mem = keyFromPassword; rq.dst.memCap = sizeof(keyFromPassword);
+    Bastion_Execute(&rq);
 
-    // ===== 10. 密码学安全随机数（系统安全随机源） =====
-    uint8_t randomBytes[64];
-    random_bytes(randomBytes, sizeof(randomBytes));
+    // ===== 9. DeriveKey 密钥派生（context + 密钥材料） =====
+    uint8_t material[] = "key-material";
+    uint8_t deriveOut[32];
+    rq = makeRequest(BASTION_ALG_KDF, BASTION_MODE_DERIVE);
+    rq.info = "my-app-context"; rq.infoLen = strlen("my-app-context");
+    rq.src.mem = material; rq.src.memLen = sizeof(material) - 1;
+    rq.outLen = sizeof(deriveOut);
+    rq.dst.mem = deriveOut; rq.dst.memCap = sizeof(deriveOut);
+    Bastion_Execute(&rq);
+
+    // ===== 10. 增量调用（网络分片、断点续传） =====
+    uint8_t digest[32];
+    rq = makeRequest(BASTION_ALG_HASH, BASTION_MODE_DEFAULT);
+    rq.dst.mem = digest; rq.dst.memCap = sizeof(digest);
+    BastionCtx* ctx = nullptr;
+    if (Bastion_Begin(&rq, &ctx) == 0) {
+        BastionSource part;
+        std::memset(&part, 0, sizeof(part));
+        part.mem = data.data();
+        part.memLen = data.size();
+        Bastion_Update(ctx, &part);
+        Bastion_Finish(ctx);
+        Bastion_Free(ctx);
+    }
+
+    // ===== 11. 随机源健康自检（KAT 已知答案测试 + 连续输出检测） =====
+    char healthDetail[256];
+    rq = makeRequest(BASTION_ALG_RANDOM, BASTION_MODE_RANDOM_HEALTH);
+    rq.dst.mem = (uint8_t*)healthDetail; rq.dst.memCap = sizeof(healthDetail);
+    BastionResult hr = Bastion_Execute(&rq);
+    // hr.processed 最低位为 KAT 结果，次低位为连续输出检测结果；dst 收到细节文本
+    bool healthOK = (hr.code == 0) && (hr.processed & 3) == 3;
 
     return 0;
 }
@@ -138,91 +252,120 @@ int main() {
 package main
 
 import (
-    "bytes"
-    "crypto/rand"
     "fmt"
 
     bastion "bastion/bastion"
 )
 
-// 从系统安全随机源取 n 字节，失败直接终止
-func mustRandom(n int) []byte {
-    b := make([]byte, n)
-    if _, err := rand.Read(b); err != nil {
-        panic(err)
-    }
-    return b
-}
-
 func main() {
-    // 准备密钥和Nonce（调用系统安全随机源）
-    key := mustRandom(32)
-    nonce := mustRandom(24) // 24字节
+    // 所有算法都走同一个 Execute，参数放进 Request
+    key := make([]byte, 32)
+    res := bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgRandom, Mode: bastion.ModeRandomBytes,
+        OutLen: 32, Dst: bastion.Sink{Mem: key},
+    })
+    if res.Code != bastion.CodeOK {
+        panic("生成密钥失败")
+    }
 
-    // ===== 1. 分组密码 - 单块加密/解密 =====
-    blockPlain := make([]byte, 32)
-    c, _ := bastion.NewCipher(key)
-    blockCipher := make([]byte, 32)
-    c.Encrypt(blockCipher, blockPlain)
-    blockDecrypted := make([]byte, 32)
-    c.Decrypt(blockDecrypted, blockCipher)
-    fmt.Printf("Block decrypted match: %v\n", bytes.Equal(blockPlain, blockDecrypted))
+    nonce := make([]byte, 24)
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgRandom, Mode: bastion.ModeRandomNonce,
+        Dst: bastion.Sink{Mem: nonce},
+    })
 
-    // ===== 2. CTR流加密（加解密同一操作） =====
+    // ===== CTR 流加密（加解密同一操作） =====
     plaintext := []byte("Secret message")
-    ciphertext, _ := bastion.CTREncrypt(key, nonce, plaintext)
-    decrypted, _ := bastion.CTRDecrypt(key, nonce, ciphertext)
+    ciphertext := make([]byte, len(plaintext))
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgCTR, Mode: bastion.ModeDefault,
+        Key: key, IV: nonce,
+        Src: bastion.Source{Mem: plaintext},
+        Dst: bastion.Sink{Mem: ciphertext},
+    })
+
+    decrypted := make([]byte, len(plaintext))
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgCTR, Mode: bastion.ModeDefault,
+        Key: key, IV: nonce,
+        Src: bastion.Source{Mem: ciphertext},
+        Dst: bastion.Sink{Mem: decrypted},
+    })
     fmt.Printf("Decrypted: %s\n", decrypted)
 
-    // ===== 3. CBC模式（PKCS#7填充） =====
-    iv := mustRandom(32)
-    cbcCiphertext, _ := bastion.CBCEncryptBytes(key, iv, plaintext)
-    cbcDecrypted, _ := bastion.CBCDecryptBytes(key, iv, cbcCiphertext)
-    fmt.Printf("CBC Decrypted: %s\n", cbcDecrypted)
-
-    // ===== 4. XTS模式（key为64字节：前32字节key1 + 后32字节key2） =====
-    xtsKey := mustRandom(64)
-    xtsCiphertext, _ := bastion.XTSEncrypt(xtsKey, plaintext, 0)
-    xtsDecrypted, _ := bastion.XTSDecrypt(xtsKey, xtsCiphertext, 0)
-    fmt.Printf("XTS Decrypted: %s\n", xtsDecrypted)
-
-    // ===== 5. AEAD认证加密（输出 ciphertext || tag） =====
+    // ===== AEAD 认证加密 =====
     aad := []byte("context info")
-    sealed, _ := bastion.GCMSeal(key, nonce, plaintext, aad)
-    opened, _ := bastion.GCMOpen(key, nonce, sealed, aad)
-    fmt.Printf("AEAD Decrypted: %s\n", opened)
+    sealed := make([]byte, len(plaintext)+16)
+    var sealedLen int64
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgAEAD, Mode: bastion.ModeSeal,
+        Key: key, IV: nonce, AD: aad,
+        Src: bastion.Source{Mem: plaintext},
+        Dst: bastion.Sink{Mem: sealed, OutLen: &sealedLen},
+    })
 
-    // ===== 6. HASH =====
+    opened := make([]byte, len(plaintext))
+    var openedLen int64
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgAEAD, Mode: bastion.ModeOpen,
+        Key: key, IV: nonce, AD: aad,
+        Src: bastion.Source{Mem: sealed[:sealedLen]},
+        Dst: bastion.Sink{Mem: opened, OutLen: &openedLen},
+    })
+
+    // ===== 哈希、XOF、HMAC、密钥派生 =====
     message := []byte("Hello, Bastion!")
-    hash := bastion.Sum(message)
-    fmt.Printf("Hash: %x\n", hash)
+    digest := make([]byte, 32)
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgHash,
+        Src: bastion.Source{Mem: message},
+        Dst: bastion.Sink{Mem: digest},
+    })
 
-    // ===== 7. HMAC =====
-    hmacKey := []byte("secret-key")
-    hmacResult := bastion.Compute(hmacKey, message)
-    fmt.Printf("HMAC: %x\n", hmacResult)
+    xofOut := make([]byte, 64) // 输出长度自定
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgXOF, OutLen: int64(len(xofOut)),
+        Src: bastion.Source{Mem: message},
+        Dst: bastion.Sink{Mem: xofOut},
+    })
 
-    // ===== 8. HKDF密钥派生 =====
-    salt := []byte("random-salt")
-    info := []byte("my-app")
-    derivedKey, _ := bastion.HKDF(key, salt, info, 32)
-    fmt.Printf("Derived Key: %x\n", derivedKey)
+    hmacOut := make([]byte, 32)
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgMAC, Key: []byte("secret-key"),
+        Src: bastion.Source{Mem: message},
+        Dst: bastion.Sink{Mem: hmacOut},
+    })
 
-    // ===== 9. PBKDF2密钥派生 =====
-    password := []byte("user-password")
-    pbkdf2Salt := []byte("random-salt")
-    keyFromPassword, _ := bastion.PBKDF2(password, pbkdf2Salt, 10000, 32)
-    fmt.Printf("Key from password: %x\n", keyFromPassword)
+    derived := make([]byte, 32)
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgKDF, Mode: bastion.ModeHKDF,
+        Key: key, Salt: []byte("random-salt"), Info: []byte("my-app"),
+        OutLen: 32, Dst: bastion.Sink{Mem: derived},
+    })
 
-    // ===== 10. DeriveKey密钥派生（BLAKE3风格） =====
-    derived := bastion.DeriveKey("my-app", key, 32)
-    fmt.Printf("DeriveKey: %x\n", derived)
+    // ===== DeriveKey 密钥派生（context + 密钥材料） =====
+    derived2 := make([]byte, 32)
+    bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgKDF, Mode: bastion.ModeDerive,
+        Info: []byte("my-app-context"),
+        Src: bastion.Source{Mem: []byte("key-material")},
+        OutLen: 32, Dst: bastion.Sink{Mem: derived2},
+    })
 
-    // ===== 11. 密码学安全随机数（系统安全随机源） =====
-    randomBytes := mustRandom(64)
-    fmt.Printf("Random bytes: %x\n", randomBytes)
+    // ===== 随机源健康自检（KAT 已知答案测试 + 连续输出检测） =====
+    detail := make([]byte, 256)
+    res := bastion.Execute(&bastion.Request{
+        Alg: bastion.AlgRandom, Mode: bastion.ModeRandomHealth,
+        Dst: bastion.Sink{Mem: detail},
+    })
+    // res.Processed 最低位为 KAT 结果，次低位为连续输出检测结果；detail 收到细节文本
+    healthOK := res.Code == bastion.CodeOK && res.Processed&3 == 3
+
+    fmt.Printf("Hash: %x\n", digest)
+    fmt.Printf("Derived Key: %x\n", derived)
 }
 ```
+
 
 ---
 
@@ -249,72 +392,101 @@ func main() {
 
 // Node.js环境
 // const Bastion = require('./Bastion.js');
-// const crypto = require('crypto').webcrypto; // Node.js 19以下无全局crypto，需这样显式引入
 
-// 准备密钥和Nonce
-const key = crypto.getRandomValues(new Uint8Array(32));
-const nonce = crypto.getRandomValues(new Uint8Array(24));
+// 所有算法都走同一个 execute，参数放进请求对象
+const key = new Uint8Array(32);
+Bastion.execute({
+    alg: Bastion.ALG_RANDOM, mode: Bastion.MODE_RANDOM_BYTES,
+    outLen: key.length, dst: { mem: key },
+});
 
-// ===== 1. 分组密码 - 单块加密/解密 =====
-const blockPlain = new Uint8Array(32); // 32字节明文块
-const blockCipher = Bastion.blockEncrypt(key, blockPlain);
-const blockDecrypted = Bastion.blockDecrypt(key, blockCipher);
+const nonce = new Uint8Array(24);
+Bastion.execute({
+    alg: Bastion.ALG_RANDOM, mode: Bastion.MODE_RANDOM_NONCE,
+    dst: { mem: nonce },
+});
 
-// ===== 2. CTR流加密（加解密同一操作） =====
+// ===== CTR 流加密（加解密同一操作） =====
 const plaintext = new TextEncoder().encode("Secret message");
-const ciphertext = Bastion.ctrCrypt(key, nonce, plaintext);
-const decrypted = Bastion.ctrCrypt(key, nonce, ciphertext);
+const ciphertext = new Uint8Array(plaintext.length);
+Bastion.execute({
+    alg: Bastion.ALG_CTR, mode: Bastion.MODE_DEFAULT,
+    key, iv: nonce,
+    src: { mem: plaintext }, dst: { mem: ciphertext },
+});
+
+const decrypted = new Uint8Array(plaintext.length);
+Bastion.execute({
+    alg: Bastion.ALG_CTR, mode: Bastion.MODE_DEFAULT,
+    key, iv: nonce,
+    src: { mem: ciphertext }, dst: { mem: decrypted },
+});
 console.log("Decrypted:", new TextDecoder().decode(decrypted));
 
-// ===== 3. CBC模式（PKCS#7填充） =====
-const iv = crypto.getRandomValues(new Uint8Array(32));
-const cbcCiphertext = Bastion.cbcEncrypt(key, iv, plaintext);
-const cbcDecrypted = Bastion.cbcDecrypt(key, iv, cbcCiphertext);
-console.log("CBC Decrypted:", new TextDecoder().decode(cbcDecrypted));
-
-// ===== 4. XTS模式（磁盘加密，支持密文窃取） =====
-const key1 = crypto.getRandomValues(new Uint8Array(32)); // 数据加密密钥
-const key2 = crypto.getRandomValues(new Uint8Array(32)); // Tweak密钥
-const xtsCiphertext = Bastion.xtsEncrypt(key1, key2, 0, plaintext);
-const xtsDecrypted = Bastion.xtsDecrypt(key1, key2, 0, xtsCiphertext);
-console.log("XTS Decrypted:", new TextDecoder().decode(xtsDecrypted));
-
-// ===== 5. AEAD认证加密（输出 ciphertext || tag） =====
+// ===== AEAD 认证加密（默认输出 密文 || 标签） =====
 const ad = new TextEncoder().encode("context info");
-const aeadCiphertext = Bastion.aeadEncrypt(key, nonce, plaintext, ad);
-const aeadDecrypted = Bastion.aeadDecrypt(key, nonce, aeadCiphertext, ad);
-console.log("AEAD Decrypted:", new TextDecoder().decode(aeadDecrypted));
+const sealed = new Uint8Array(plaintext.length + Bastion.TAG_SIZE);
+Bastion.execute({
+    alg: Bastion.ALG_AEAD, mode: Bastion.MODE_SEAL,
+    key, iv: nonce, ad,
+    src: { mem: plaintext }, dst: { mem: sealed },
+});
 
-// ===== 6. HASH =====
+const opened = new Uint8Array(plaintext.length);
+const openRes = Bastion.execute({
+    alg: Bastion.ALG_AEAD, mode: Bastion.MODE_OPEN,
+    key, iv: nonce, ad,
+    src: { mem: sealed }, dst: { mem: opened },
+});
+if (openRes.code !== Bastion.CODE_OK) throw new Error("认证失败");
+
+// ===== 哈希、XOF、HMAC、密钥派生 =====
 const message = new TextEncoder().encode("Hello, Bastion!");
-const hash = Bastion.hash(message);
-console.log("Hash:", Array.from(hash).map(b => b.toString(16).padStart(2, '0')).join(''));
+const digest = new Uint8Array(32);
+Bastion.execute({ alg: Bastion.ALG_HASH, src: { mem: message }, dst: { mem: digest } });
 
-// ===== 7. HMAC =====
-const hmacKey = new TextEncoder().encode("secret-key");
-const hmacResult = Bastion.hmac(hmacKey, message);
-console.log("HMAC:", Array.from(hmacResult).map(b => b.toString(16).padStart(2, '0')).join(''));
+const xofOut = new Uint8Array(64); // 输出长度自定
+Bastion.execute({
+    alg: Bastion.ALG_XOF, outLen: xofOut.length,
+    src: { mem: message }, dst: { mem: xofOut },
+});
 
-// ===== 8. HKDF密钥派生 =====
-const salt = new TextEncoder().encode("random-salt");
-const info = new TextEncoder().encode("my-app");
-const derivedKey = Bastion.hkdf(key, salt, info, 32);
-console.log("Derived Key:", Array.from(derivedKey).map(b => b.toString(16).padStart(2, '0')).join(''));
+const hmacOut = new Uint8Array(32);
+Bastion.execute({
+    alg: Bastion.ALG_MAC, key: new TextEncoder().encode("secret-key"),
+    src: { mem: message }, dst: { mem: hmacOut },
+});
 
-// ===== 9. PBKDF2密钥派生 =====
-const password = new TextEncoder().encode("user-password");
-const pbkdf2Salt = new TextEncoder().encode("random-salt");
-const keyFromPassword = Bastion.pbkdf2(password, pbkdf2Salt, 10000, 32);
-console.log("Key from password:", Array.from(keyFromPassword).map(b => b.toString(16).padStart(2, '0')).join(''));
+const derived = new Uint8Array(32);
+Bastion.execute({
+    alg: Bastion.ALG_KDF, mode: Bastion.MODE_HKDF,
+    key, salt: new TextEncoder().encode("random-salt"),
+    info: new TextEncoder().encode("my-app"), outLen: 32,
+    dst: { mem: derived },
+});
 
-// ===== 10. DeriveKey密钥派生（BLAKE3风格） =====
-const derived = Bastion.deriveKey("my-app", key, 32);
-console.log("DeriveKey:", Array.from(derived).map(b => b.toString(16).padStart(2, '0')).join(''));
+// ===== DeriveKey 密钥派生（context + 密钥材料） =====
+const derived2 = new Uint8Array(32);
+Bastion.execute({
+    alg: Bastion.ALG_KDF, mode: Bastion.MODE_DERIVE,
+    info: "my-app-context",
+    src: { mem: new TextEncoder().encode("key-material") },
+    outLen: 32,
+    dst: { mem: derived2 },
+});
 
-// ===== 11. 密码学安全随机数（Web Crypto 标准随机源） =====
-const randomBytes = crypto.getRandomValues(new Uint8Array(64));
-console.log("Random bytes:", Array.from(randomBytes).map(b => b.toString(16).padStart(2, '0')).join(''));
+// ===== 随机源健康自检（仅本地运行时可用；浏览器/Node 返回不支持） =====
+const detail = new Uint8Array(256);
+const healthRes = Bastion.execute({
+    alg: Bastion.ALG_RANDOM, mode: Bastion.MODE_RANDOM_HEALTH,
+    dst: { mem: detail },
+});
+// healthRes.processed 最低位为 KAT 结果，次低位为连续输出检测结果；detail 收到细节文本
+
+console.log("Hash:", Array.from(digest).map(b => b.toString(16).padStart(2, '0')).join(''));
+console.log("Derived Key:", Array.from(derived).map(b => b.toString(16).padStart(2, '0')).join(''));
 ```
+
 
 ---
 
@@ -323,84 +495,107 @@ console.log("Random bytes:", Array.from(randomBytes).map(b => b.toString(16).pad
 **使用示例：**
 
 ```rust
-use std::io::Cursor;
-use getrandom::getrandom; // 系统安全随机源
+use bastion::{execute, Request, Sink, Source, ALG_AEAD, ALG_CTR, ALG_HASH, ALG_KDF, ALG_RANDOM, ALG_XOF, MODE_DEFAULT, MODE_DERIVE, MODE_RANDOM_HEALTH, MODE_SEAL};
 
-fn main() -> std::io::Result<()> {
-    // 准备密钥和Nonce（调用系统密码学安全随机数）
-    let mut key = [0u8; bastion::KEY_SIZE];     // 32字节
-    getrandom(&mut key).expect("RNG 失败");
-    let mut nonce = [0u8; bastion::NONCE_SIZE]; // 24字节，CTR/AEAD要求严格24字节
-    getrandom(&mut nonce).expect("RNG 失败");
+// 统一入口：填好 Request 后调用 execute
+fn main() {
+    let key = [7u8; 32];
+    let nonce = [9u8; 24];
+    let plaintext: &[u8] = b"Secret message";
 
-    // ===== 1. 分组密码 - 单块加密/解密 =====
-    let block_plain = [7u8; 32]; // 32字节明文块
-    let cipher = bastion::BlockCipher::new(&key);
-    let block_cipher = cipher.encrypt_block(&block_plain);
-    let block_decrypted = cipher.decrypt_block(&block_cipher);
-    assert_eq!(block_plain, block_decrypted);
+    // ===== CTR 流加密（加解密同一操作） =====
+    let mut ciphertext = vec![0u8; plaintext.len()];
+    let mut req = Request {
+        alg: ALG_CTR, mode: MODE_DEFAULT,
+        key: &key, key2: &[], iv: &nonce,
+        ad: &[], tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: 0, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(plaintext),
+        dst: Sink::Mem(&mut ciphertext[..]),
+        out_tag: None, out_len_ptr: None,
+    };
+    assert_eq!(execute(&mut req).code, 0);
 
-    // ===== 2. CTR流加密（加解密同一操作，输入输出走流式） =====
-    let plaintext = b"Secret message";
-    let mut ciphertext = Vec::new();
-    bastion::ctr_crypt(&key, &nonce, &mut Cursor::new(plaintext), &mut ciphertext)?;
-    let mut decrypted = Vec::new();
-    bastion::ctr_crypt(&key, &nonce, &mut Cursor::new(&ciphertext[..]), &mut decrypted)?;
+    let mut decrypted = vec![0u8; plaintext.len()];
+    let mut req = Request {
+        alg: ALG_CTR, mode: MODE_DEFAULT,
+        key: &key, key2: &[], iv: &nonce,
+        ad: &[], tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: 0, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(&ciphertext[..]),
+        dst: Sink::Mem(&mut decrypted[..]),
+        out_tag: None, out_len_ptr: None,
+    };
+    assert_eq!(execute(&mut req).code, 0);
     assert_eq!(plaintext, &decrypted[..]);
 
-    // ===== 3. CBC模式（PKCS#7填充，IV固定32字节） =====
-    let mut iv = [0u8; bastion::BLOCK_SIZE];
-    getrandom(&mut iv).expect("RNG 失败");
-    let mut cbc_ciphertext = Vec::new();
-    bastion::cbc_encrypt(&key, &iv, &mut Cursor::new(plaintext), &mut cbc_ciphertext)?;
-    let mut cbc_decrypted = Vec::new();
-    bastion::cbc_decrypt(&key, &iv, &mut Cursor::new(&cbc_ciphertext[..]), &mut cbc_decrypted)?;
-    assert_eq!(plaintext, &cbc_decrypted[..]);
+    // ===== 哈希 =====
+    let mut digest = [0u8; 32];
+    let mut req = Request {
+        alg: ALG_HASH, mode: MODE_DEFAULT,
+        key: &[], key2: &[], iv: &[], ad: &[], tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: 0, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(plaintext),
+        dst: Sink::Mem(&mut digest),
+        out_tag: None, out_len_ptr: None,
+    };
+    assert_eq!(execute(&mut req).code, 0);
 
-    // ===== 4. XTS模式（磁盘加密，key为64字节：前32字节key1 + 后32字节key2，数据至少一个完整块32字节） =====
-    let mut xts_key = [0u8; 64];
-    getrandom(&mut xts_key).expect("RNG 失败");
-    let sector_data = [42u8; 64];
-    let xts_ciphertext = bastion::xts_encrypt(&xts_key, &sector_data, 0);
-    let xts_decrypted = bastion::xts_decrypt(&xts_key, &xts_ciphertext, 0);
-    assert_eq!(sector_data, &xts_decrypted[..]);
+    // ===== XOF 可扩展输出（输出长度自定，offset 可选起始偏移） =====
+    let mut xof_out = vec![0u8; 64];
+    let mut req = Request {
+        alg: ALG_XOF, mode: MODE_DEFAULT,
+        key: &[], key2: &[], iv: &[], ad: &[], tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: xof_out.len() as i64, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(plaintext),
+        dst: Sink::Mem(&mut xof_out),
+        out_tag: None, out_len_ptr: None,
+    };
+    assert_eq!(execute(&mut req).code, 0);
 
-    // ===== 5. AEAD认证加密（输出 密文 || tag，tag固定16字节） =====
-    let aad = b"context info";
-    let mut sealed = Vec::new();
-    bastion::aead_seal(&key, &nonce, &mut Cursor::new(plaintext), &mut sealed, aad)?;
-    let mut opened = Vec::new();
-    bastion::aead_open(&key, &nonce, &mut Cursor::new(&sealed[..]), &mut opened, aad)?;
-    assert_eq!(plaintext, &opened[..]);
+    // ===== AEAD 认证加密（默认输出密文 || 标签） =====
+    let mut sealed = vec![0u8; plaintext.len() + 16];
+    let mut sealed_len = 0i64;
+    let mut req = Request {
+        alg: ALG_AEAD, mode: MODE_SEAL,
+        key: &key, key2: &[], iv: &nonce, ad: b"context info",
+        tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: 0, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(plaintext),
+        dst: Sink::Mem(&mut sealed[..]),
+        out_tag: None, out_len_ptr: Some(&mut sealed_len),
+    };
+    assert_eq!(execute(&mut req).code, 0);
 
-    // ===== 6. HASH =====
-    let message = b"Hello, Bastion!";
-    let hash = bastion::hash(&mut Cursor::new(message))?;
+    // ===== DeriveKey 密钥派生（context + 密钥材料） =====
+    let mut derived = vec![0u8; 32];
+    let mut req = Request {
+        alg: ALG_KDF, mode: MODE_DERIVE,
+        key: &[], key2: &[], iv: &[], ad: &[], tag: &[],
+        info: b"my-app-context", salt: &[],
+        iterations: 0, out_len: 32, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(b"key-material"),
+        dst: Sink::Mem(&mut derived),
+        out_tag: None, out_len_ptr: None,
+    };
+    assert_eq!(execute(&mut req).code, 0);
 
-    // ===== 7. HMAC =====
-    let hmac_key = b"secret-key";
-    let hmac_result = bastion::hmac(hmac_key, &mut Cursor::new(message))?;
-
-    // ===== 8. HKDF密钥派生 =====
-    let salt = b"random-salt";
-    let info = b"my-app";
-    let derived_key = bastion::hkdf(&key, salt, info, 32);
-
-    // ===== 9. PBKDF2密钥派生 =====
-    let password = b"user-password";
-    let pbkdf2_salt = b"random-salt";
-    let key_from_password = bastion::pbkdf2(password, pbkdf2_salt, 10000, 32);
-
-    // ===== 10. DeriveKey密钥派生（BLAKE3风格） =====
-    let derived = bastion::derive_key("my-app", &key, 32);
-
-    // ===== 11. 密码学安全随机数（系统安全随机源） =====
-    let mut random_bytes = [0u8; 64];
-    getrandom(&mut random_bytes).expect("RNG 失败");
-
-    Ok(())
+    // ===== 随机源健康自检（KAT 已知答案测试 + 连续输出检测） =====
+    let mut detail = [0u8; 256];
+    let mut req = Request {
+        alg: ALG_RANDOM, mode: MODE_RANDOM_HEALTH,
+        key: &[], key2: &[], iv: &[], ad: &[], tag: &[], info: &[], salt: &[],
+        iterations: 0, out_len: 0, sector: 0, sector_size: 0, offset: 0,
+        src: Source::Mem(&[]),
+        dst: Sink::Mem(&mut detail),
+        out_tag: None, out_len_ptr: None,
+    };
+    let res = execute(&mut req);
+    // res.processed 最低位为 KAT 结果，次低位为连续输出检测结果；detail 收到细节文本
+    assert_eq!(res.code, 0);
 }
 ```
+
 
 ---
 

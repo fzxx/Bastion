@@ -1,4 +1,5 @@
 // Bastion 棱堡 算法库
+// Node 与浏览器双兼容，算法逻辑跟 Go 版本完全对齐：256 位分组、16 轮、CTR/CBC/XTS/AEAD、Hash/HMAC/HKDF/PBKDF2/DeriveKey
 
 (function (root, factory) {
     if (typeof module === 'object' && module.exports) {
@@ -17,7 +18,7 @@ const KEY_SIZE = 32;          // 密钥固定 32 字节
 const NONCE_SIZE = 24;        // nonce，CTR/AEAD 都用这个，192 位
 const TAG_SIZE = 16;          // AEAD 认证标签，128 位
 const ROUNDS = 16;            // 默认轮数，别乱改
-const ARX_ROUNDS = ROUNDS;    // ARX 压缩函数的轮数，与分组密码轮数一致
+const ARX_ROUNDS = ROUNDS;    // 压缩函数使用的分组密码轮数
 
 // 旋转常数是算法定死的，相当于这套算法的"配方"，改一个安全性就变了
 const GM_R1 = 13, GM_R2 = 19, GM_R3 = 23, GM_R4 = 29;
@@ -31,12 +32,6 @@ const GF8_POLY = 0x2D;  // GF(2^8) 不可约多项式 x^8 + x^5 + x^3 + x^2 + 1
 
 // 4 个 S 盒的 delta，密钥扩展用 S0-S3
 const SBOX_DELTAS = [0x00, 0x5A, 0xB4, 0x2D];
-
-// SHA-256 风格的初始 IV，素数平方根小数部分
-const ARX_INIT_STATE = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-]);
 
 // 工具函数
 
@@ -74,23 +69,24 @@ function wipe(...arrs) {
     }
 }
 
-// 32 位无符号加法，>>> 0 转回无符号
+// 32 位无符号加法，JS 位运算是有符号的，得用 >>> 0 强制转回无符号
 function addU32(a, b) { return (a + b) >>> 0; }
 
-// 循环右移，加密方向统一用右旋
-function rotr32(x, r) { return ((x >>> r) | (x << (32 - r))) >>> 0; }
+// 循环右移，加密方向统一用右旋；r 为 0 时直接返回原值，避免 x << 32 被截成 0
+function rotr32(x, r) { return r === 0 ? x >>> 0 : ((x >>> r) | (x << (32 - r))) >>> 0; }
 
-// 循环左移，只在解密时用，是右旋的逆运算
-function rotl32(x, r) { return ((x << r) | (x >>> (32 - r))) >>> 0; }
+// 循环左移，只在解密时用，是右旋的逆运算；r 为 0 时直接返回原值
+function rotl32(x, r) { return r === 0 ? x >>> 0 : ((x << r) | (x >>> (32 - r))) >>> 0; }
 
 // xmx 乘法置换，MurmurHash3 的 finalizer，给常数增加非线性
 function xmxFinalize(x) {
-    x = (x ^ (x >>> 16)) >>> 0;
-    // 乘完用 >>> 0 转回无符号
-    x = Math.imul(x, 0x45d9f3b) >>> 0;
-    x = (x ^ (x >>> 16)) >>> 0;
-    x = Math.imul(x, 0x45d9f3b) >>> 0;
-    x = (x ^ (x >>> 16)) >>> 0;
+    // 中间步骤都在 32 位整数上做位运算，最后统一转无符号
+    x ^= x >>> 16;
+    // 0x45d9f3b 跟 Go 版本一致，Math.imul 返回 32 位有符号位模式
+    x = Math.imul(x, 0x45d9f3b);
+    x ^= x >>> 16;
+    x = Math.imul(x, 0x45d9f3b);
+    x ^= x >>> 16;
     return x >>> 0;
 }
 
@@ -98,6 +94,9 @@ function xmxFinalize(x) {
 function readU32LE(buf, off) {
     return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
 }
+
+// 平台字节序：小端时整块消息可以直接按 32 位读，省掉逐字节拼接
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 // 小端写 32 位
 function writeU32LE(buf, off, v) {
@@ -129,7 +128,7 @@ function constantTimeCompare(a, b) {
 
 // S 盒构造
 
-// GF(2^8) 乘法，多项式 0x12D
+// GF(2^8) 乘法，多项式 0x2D（约简表示，完整多项式 0x12D）
 function gf8Mul(a, b) {
     let result = 0;
     for (let i = 0; i < 8; i++) {
@@ -150,12 +149,12 @@ function gf8Inv(a) {
     // a^(254) = a^(-1)，因为 a^255 = 1
     for (let exp = 254; exp > 0; exp >>>= 1) {
         if (exp & 1) result = gf8Mul(result, base);
-        base = gf8Mul(base, base);
+        if (exp > 1) base = gf8Mul(base, base);
     }
     return result;
 }
 
-// Bastion 仿射变换，非循环矩阵
+// Bastion 仿射变换，非循环矩阵，跟 AES 的循环矩阵不一样
 function affineBastion(x) {
     const b0 = (x >>> 0) & 1, b1 = (x >>> 1) & 1, b2 = (x >>> 2) & 1, b3 = (x >>> 3) & 1;
     const b4 = (x >>> 4) & 1, b5 = (x >>> 5) & 1, b6 = (x >>> 6) & 1, b7 = (x >>> 7) & 1;
@@ -213,14 +212,18 @@ for (let r = 0; r < ROUNDS; r++) roundConstants.push(new Uint32Array(8));
     }
 })();
 
-// 末块封口常数（π 派生），标记最后一块，阻断长度扩展
+// 末块封口常数（π 派生的固定常数）
+// 末块压缩时加进待加密的链值，标记这是最后一块，阻断长度扩展
 const finalConst = new Uint32Array([
     0x8F02C1BA, 0xB7ED2F35, 0x61711891, 0xDE7A9041,
     0x758EDD75, 0x47708A47, 0x07B0E7A5, 0x4B91FB25,
 ]);
 
-// 非末块用的全零封口常数，全局共用一份
-const zeroSeal = new Uint32Array(8);
+// 前馈常数：π 十六进制小数第 129–136 个字（紧接 128 个轮常数之后）
+const hashFeedConst = new Uint32Array([
+    0x25D479D8, 0xF6E8DEF7, 0xE3FE501A, 0xB6794C3B,
+    0x976CE0BD, 0x04C006BA, 0xC1A94FB6, 0x409F60C4,
+]);
 
 // 对 uint32 用 S0-S3 做 S 盒替换，密钥扩展里用
 function sboxWordApply32(v) {
@@ -230,7 +233,7 @@ function sboxWordApply32(v) {
             sbox0T0[v & 0xff]) >>> 0;
 }
 
-// 模块初始化，加载库时跑一次
+// 模块初始化，加载库时跑一次，把 S 盒准备好（轮常数已写死在 roundConstants 里）
 function init() {
     const base = genSbox();
     // 4 个 S 盒各自异或一个 delta
@@ -240,7 +243,7 @@ function init() {
             sboxes[i][j] = base[j] ^ SBOX_DELTAS[i];
         }
     }
-    // 预移位表
+    // 预移位表，查表时直接拿到移好位的值
     for (let i = 0; i < 256; i++) {
         sbox0T0[i]  = sboxes[0][i];
         sbox1T8[i]  = sboxes[1][i] << 8;
@@ -250,6 +253,36 @@ function init() {
 }
 
 init();
+
+// 从 8 个密钥字展开 144 个轮密钥，分组密码与哈希压缩共用
+function expandKeyWords(w) {
+    const totalWords = (ROUNDS + 2) * 8;
+
+    for (let i = 8; i < totalWords; i++) {
+        let temp = w[i - 1] >>> 0;
+        if (i % 8 === 0) {
+            temp = rotl32(temp, 8);
+            temp = sboxWordApply32(temp);
+        } else if (i % 4 === 0) {
+            temp = sboxWordApply32(temp);
+            temp = rotl32(temp, 16);
+            temp = addU32(temp, rotl32(temp, 7));
+        } else {
+            // 每步都注入 xmx 非线性，增强扩散
+            temp = xmxFinalize(temp);
+        }
+        w[i] = (w[i - 8] ^ temp) >>> 0;
+    }
+
+    // 把圆周率派生的固定轮常数预合并进轮密钥，省掉运行时的查找和异或
+    for (let r = 0; r < ROUNDS; r++) {
+        const base = (r + 1) * 8;  // 跳过输入白化 w[0..7]
+        const sc = roundConstants[r];
+        for (let j = 0; j < 8; j++) {
+            w[base + j] = (w[base + j] ^ sc[j]) >>> 0;
+        }
+    }
+}
 
 // 分组密码
 
@@ -271,32 +304,9 @@ class BlockCipher {
     // 密钥扩展，输出 144 个 uint32
     expandKey(key) {
         const w = this.roundKeys;
-        const totalWords = (this.rounds + 2) * 8;
+        // 直接按小端加载 8 个 uint32
         for (let i = 0; i < 8; i++) w[i] = readU32LE(key, i * 4);
-
-        for (let i = 8; i < totalWords; i++) {
-            let temp = w[i - 1] >>> 0;
-            if (i % 8 === 0) {
-                temp = rotl32(temp, 8);
-                temp = sboxWordApply32(temp);
-            } else if (i % 4 === 0) {
-                temp = sboxWordApply32(temp);
-                temp = rotl32(temp, 16);
-                temp = addU32(temp, rotl32(temp, 7));
-            } else {
-                temp = xmxFinalize(temp);
-            }
-            w[i] = (w[i - 8] ^ temp) >>> 0;
-        }
-
-        // 轮常数预合并进轮密钥，运行时少一次异或
-        for (let r = 0; r < this.rounds; r++) {
-            const base = (r + 1) * 8;  // 跳过输入白化 w[0..7]
-            const sc = roundConstants[r];
-            for (let j = 0; j < 8; j++) {
-                w[base + j] = (w[base + j] ^ sc[j]) >>> 0;
-            }
-        }
+        expandKeyWords(w);
     }
 
     // 单块加密，src 和 dst 都是 32 字节
@@ -331,7 +341,7 @@ class BlockCipher {
             dst);
     }
 
-    // 用完清零，清零后实例作废
+    // 用完清零，别把密钥留在内存里；清零后实例作废，再调用会被上面两个入口拦下
     zeroize() {
         this.roundKeys.fill(0);
         this.rounds = 0;
@@ -339,7 +349,8 @@ class BlockCipher {
     }
 }
 
-// 加密主循环，结果直接写进 dst，省掉每块的闭包和临时数组分配
+// 加密主循环，写成一个独立函数让 encryptBlock 调用
+// 结果直接写进 dst，省掉每块的闭包和临时数组分配
 function encryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
     const k = c.roundKeys;
     const rounds = c.rounds;
@@ -354,14 +365,14 @@ function encryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
     for (let r = 0; r < rounds; r++) {
         // ColumnMix：偶数轮 G_Mix，奇数轮 H_Mix
         if ((r & 1) === 0) {
-            // G_Mix
+            // G_Mix，旋转加法绑定
             s0 = addU32(s0, rotr32(s2, GM_R5)); s1 = addU32(s1, rotr32(s3, GM_R5));
             s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
             s6 = rotr32(s6, GM_R1); s7 = rotr32(s7, GM_R1);
             s4 = addU32(s4, rotr32(s6, GM_R6)); s5 = addU32(s5, rotr32(s7, GM_R6));
             s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
             s2 = rotr32(s2, GM_R2); s3 = rotr32(s3, GM_R2);
-            // 折回 XOR
+            // 折回 XOR：s4 反馈到 s0，打破单向数据流
             s0 = (s0 ^ rotr32(s4, GM_R9)) >>> 0; s1 = (s1 ^ rotr32(s5, GM_R9)) >>> 0;
             s0 = addU32(s0, rotr32(s2, GM_R7)); s1 = addU32(s1, rotr32(s3, GM_R7));
             s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
@@ -370,7 +381,7 @@ function encryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
             s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
             s2 = rotr32(s2, GM_R4); s3 = rotr32(s3, GM_R4);
         } else {
-            // H_Mix，旋转量不同
+            // H_Mix，辅助扩散，跟 G_Mix 结构一样但旋转量不同
             s0 = addU32(s0, rotr32(s2, HM_R5)); s1 = addU32(s1, rotr32(s3, HM_R5));
             s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
             s6 = rotr32(s6, HM_R1); s7 = rotr32(s7, HM_R1);
@@ -390,7 +401,7 @@ function encryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
         let t = s0; s0 = s2; s2 = s7; s7 = s1;
         s1 = s5; s5 = s4; s4 = s3; s3 = s6; s6 = t;
 
-        // AddRoundKey
+        // AddRoundKey，圆周率派生的固定轮常数已经预合并进去了
         s0 = (s0 ^ k[ki]) >>> 0; s1 = (s1 ^ k[ki + 1]) >>> 0;
         s2 = (s2 ^ k[ki + 2]) >>> 0; s3 = (s3 ^ k[ki + 3]) >>> 0;
         s4 = (s4 ^ k[ki + 4]) >>> 0; s5 = (s5 ^ k[ki + 5]) >>> 0;
@@ -431,7 +442,7 @@ function decryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
 
         // 逆 ColumnMix
         if ((r & 1) === 0) {
-            // 逆 G_Mix
+            // 逆 G_Mix，倒着把每一步还原
             s2 = (rotl32(s2, GM_R4) ^ s4) >>> 0; s3 = (rotl32(s3, GM_R4) ^ s5) >>> 0;
             s4 = (s4 - rotr32(s6, GM_R8)) >>> 0; s5 = (s5 - rotr32(s7, GM_R8)) >>> 0;
             s6 = (rotl32(s6, GM_R3) ^ s0) >>> 0; s7 = (rotl32(s7, GM_R3) ^ s1) >>> 0;
@@ -463,159 +474,367 @@ function decryptBlockInlineRef(c, s0, s1, s2, s3, s4, s5, s6, s7, dst) {
     writeU32LE(dst, 24, (s6 ^ k[6]) >>> 0); writeU32LE(dst, 28, (s7 ^ k[7]) >>> 0);
 }
 
-// ARX 压缩函数
+// 压缩函数的工作数组，模块级复用，避免每块新建
+const hashRoundKeys = new Uint32Array(8);
+const hashMsgWords = new Uint32Array(8);
+// 64 字节块的后半块白化字与消息字
+const hashRoundKeysHi = new Uint32Array(8);
+const hashMsgWordsHi = new Uint32Array(8);
 
-// ARX 的一轮变换，跟分组密码主循环共用 G/H Mix，但没有 S 盒和密钥
-function arxRound(s, round) {
-    // 就地读写工作数组，省掉每轮新建数组分配
-    let s0 = s[0], s1 = s[1], s2 = s[2], s3 = s[3];
-    let s4 = s[4], s5 = s[5], s6 = s[6], s7 = s[7];
-    if ((round & 1) === 0) {
-        s0 = addU32(s0, rotr32(s2, GM_R5)); s1 = addU32(s1, rotr32(s3, GM_R5));
-        s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
-        s6 = rotr32(s6, GM_R1); s7 = rotr32(s7, GM_R1);
-        s4 = addU32(s4, rotr32(s6, GM_R6)); s5 = addU32(s5, rotr32(s7, GM_R6));
-        s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
-        s2 = rotr32(s2, GM_R2); s3 = rotr32(s3, GM_R2);
-        s0 = (s0 ^ rotr32(s4, GM_R9)) >>> 0; s1 = (s1 ^ rotr32(s5, GM_R9)) >>> 0;
-        s0 = addU32(s0, rotr32(s2, GM_R7)); s1 = addU32(s1, rotr32(s3, GM_R7));
-        s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
-        s6 = rotr32(s6, GM_R3); s7 = rotr32(s7, GM_R3);
-        s4 = addU32(s4, rotr32(s6, GM_R8)); s5 = addU32(s5, rotr32(s7, GM_R8));
-        s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
-        s2 = rotr32(s2, GM_R4); s3 = rotr32(s3, GM_R4);
-    } else {
-        s0 = addU32(s0, rotr32(s2, HM_R5)); s1 = addU32(s1, rotr32(s3, HM_R5));
-        s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
-        s6 = rotr32(s6, HM_R1); s7 = rotr32(s7, HM_R1);
-        s4 = addU32(s4, rotr32(s6, HM_R6)); s5 = addU32(s5, rotr32(s7, HM_R6));
-        s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
-        s2 = rotr32(s2, HM_R2); s3 = rotr32(s3, HM_R2);
-        s0 = (s0 ^ rotr32(s4, HM_R9)) >>> 0; s1 = (s1 ^ rotr32(s5, HM_R9)) >>> 0;
-        s0 = addU32(s0, rotr32(s2, HM_R7)); s1 = addU32(s1, rotr32(s3, HM_R7));
-        s6 = (s6 ^ s0) >>> 0; s7 = (s7 ^ s1) >>> 0;
-        s6 = rotr32(s6, HM_R3); s7 = rotr32(s7, HM_R3);
-        s4 = addU32(s4, rotr32(s6, HM_R8)); s5 = addU32(s5, rotr32(s7, HM_R8));
-        s2 = (s2 ^ s4) >>> 0; s3 = (s3 ^ s5) >>> 0;
-        s2 = rotr32(s2, HM_R4); s3 = rotr32(s3, HM_R4);
+// 完整 chunk 的双缓冲白化字：下一块的白化字提前算，与当前块压缩错开
+const hashWLoA = new Uint32Array(8);
+const hashWHiA = new Uint32Array(8);
+const hashWLoB = new Uint32Array(8);
+const hashWHiB = new Uint32Array(8);
+const hashKeyBufsLo = [hashWLoA, hashWLoB];
+const hashKeyBufsHi = [hashWHiA, hashWHiB];
+
+// 轻量密钥映射：两半消息各自经 xmx 掺搅与 S 盒混淆映射成 8 个白化字。
+// 两条乘法链互不依赖，交错执行让 JIT 生成的代码同时调度两路
+function hashKeyMap2(outLo, mLo, outHi, mHi) {
+    const a = outLo, b = outHi;
+    for (let i = 0; i < 8; i++) { a[i] = mLo[i] >>> 0; b[i] = mHi[i] >>> 0; }
+
+    // 4 次圆周平移，让每个消息字的影响扩散到全部 8 个白化字
+    for (let k = 0; k < 4; k++) {
+        let ta = a[7], tb = b[7];
+        for (let i = 7; i > 0; i--) {
+            ta = (a[i - 1] ^ xmxFinalize(ta)) >>> 0;
+            tb = (b[i - 1] ^ xmxFinalize(tb)) >>> 0;
+            a[i - 1] = (a[i - 1] ^ ta) >>> 0;
+            b[i - 1] = (b[i - 1] ^ tb) >>> 0;
+        }
+        a[7] = (a[7] ^ xmxFinalize(ta)) >>> 0;
+        b[7] = (b[7] ^ xmxFinalize(tb)) >>> 0;
+        // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+        a[3] = sboxWordApply32(a[3]);
+        a[6] = sboxWordApply32(a[6]);
+        b[3] = sboxWordApply32(b[3]);
+        b[6] = sboxWordApply32(b[6]);
     }
-    // ShiftRows，单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
-    let t = s0; s0 = s2; s2 = s7; s7 = s1;
-    s1 = s5; s5 = s4; s4 = s3; s3 = s6; s6 = t;
-
-    // 写回工作数组
-    s[0] = s0; s[1] = s1; s[2] = s2; s[3] = s3;
-    s[4] = s4; s[5] = s5; s[6] = s6; s[7] = s7;
 }
 
-// 压缩函数的工作数组，模块级复用，避免每块新建
-const arxWork = new Uint32Array(8);
+// 把 32 字节块按小端读成 8 个字；take 不足 32 时补零（长度已绑进 chunk IV）
+// 整块直接读，不再为每块新建 Uint8Array
+function loadBlockWords(m, data, off, take) {
+    if (take === 32) {
+        for (let i = 0; i < 8; i++) m[i] = readU32LE(data, off + i * 4);
+    } else {
+        for (let i = 0; i < 8; i++) m[i] = 0;
+        for (let i = 0; i < take; i++) {
+            m[i >> 2] = (m[i >> 2] | (data[off + i] << ((i & 3) * 8))) >>> 0;
+        }
+    }
+}
 
-// 对一个 32 字节消息块做 16 轮 ARX 压缩，Davies-Meyer 前馈；last=true 时注入封口常数
+// 从 data 的 off 处取一个 64 字节块，算出两半白化字
+function arxKeyMapAt(data, off, wLo, wHi) {
+    loadBlockWords(hashMsgWords, data, off, 32);
+    loadBlockWords(hashMsgWordsHi, data, off + 32, 32);
+    hashKeyMap2(wLo, hashMsgWords, wHi, hashMsgWordsHi);
+}
+
+// 小端平台：从 32 位视图直接读一个 64 字节块的两半消息字
+function arxKeyMapWordsAt(words, off, wLo, wHi) {
+    for (let i = 0; i < 8; i++) {
+        hashMsgWords[i] = words[off + i];
+        hashMsgWordsHi[i] = words[off + 8 + i];
+    }
+    hashKeyMap2(wLo, hashMsgWords, wHi, hashMsgWordsHi);
+}
+
+// 对一个 64 字节消息块做一次压缩：前 32 字节进前 8 轮、后 32 字节进后 8 轮，
+// 链值（末块加封口常数）每轮吸收白化字加密后与旧链值异或
 function arxCompress(state, block, last) {
-    // 消息字读成局部变量，省掉每块的数组分配
-    const m0 = readU32LE(block, 0), m1 = readU32LE(block, 4);
-    const m2 = readU32LE(block, 8), m3 = readU32LE(block, 12);
-    const m4 = readU32LE(block, 16), m5 = readU32LE(block, 20);
-    const m6 = readU32LE(block, 24), m7 = readU32LE(block, 28);
+    // 两半消息各自映射成 8 个白化字，作为两段轮函数的密钥材料
+    arxKeyMapAt(block, 0, hashRoundKeys, hashRoundKeysHi);
+    arxCompressWithW(state, hashRoundKeys, hashRoundKeysHi, last);
+}
 
+// 两半白化字已算好时的压缩主体
+function arxCompressWithW(state, wLo, wHi, last) {
     // 保存旧状态，最后前馈要用
     const o0 = state[0], o1 = state[1], o2 = state[2], o3 = state[3];
     const o4 = state[4], o5 = state[5], o6 = state[6], o7 = state[7];
 
-    // 封口常数只加在吸收阶段，不参与末尾前馈
-    const seal = last ? finalConst : zeroSeal;
+    // 末块把封口常数加进待加密的链值
+    let t0 = last ? addU32(o0, finalConst[0]) : o0;
+    let t1 = last ? addU32(o1, finalConst[1]) : o1;
+    let t2 = last ? addU32(o2, finalConst[2]) : o2;
+    let t3 = last ? addU32(o3, finalConst[3]) : o3;
+    let t4 = last ? addU32(o4, finalConst[4]) : o4;
+    let t5 = last ? addU32(o5, finalConst[5]) : o5;
+    let t6 = last ? addU32(o6, finalConst[6]) : o6;
+    let t7 = last ? addU32(o7, finalConst[7]) : o7;
 
-    // 消息模加注入（末块含封口常数）
-    const s = arxWork;
-    s[0] = addU32(addU32(o0, m0), seal[0]); s[1] = addU32(addU32(o1, m1), seal[1]);
-    s[2] = addU32(addU32(o2, m2), seal[2]); s[3] = addU32(addU32(o3, m3), seal[3]);
-    s[4] = addU32(addU32(o4, m4), seal[4]); s[5] = addU32(addU32(o5, m5), seal[5]);
-    s[6] = addU32(addU32(o6, m6), seal[6]); s[7] = addU32(addU32(o7, m7), seal[7]);
+    // 输入白化：两半一起异或，后半消息差也进入第 0 轮
+    t0 = (t0 ^ wLo[0] ^ wHi[0]) >>> 0; t1 = (t1 ^ wLo[1] ^ wHi[1]) >>> 0;
+    t2 = (t2 ^ wLo[2] ^ wHi[2]) >>> 0; t3 = (t3 ^ wLo[3] ^ wHi[3]) >>> 0;
+    t4 = (t4 ^ wLo[4] ^ wHi[4]) >>> 0; t5 = (t5 ^ wLo[5] ^ wHi[5]) >>> 0;
+    t6 = (t6 ^ wLo[6] ^ wHi[6]) >>> 0; t7 = (t7 ^ wLo[7] ^ wHi[7]) >>> 0;
 
+    // 16 轮 G/H Mix + ShiftRows + 白化字注入；后半换 wHi 与 5r 注入序号
     for (let r = 0; r < ARX_ROUNDS; r++) {
-        arxRound(s, r);
-        // 每轮异或圆周率派生的轮常数做域分离
-        const c = roundConstants[r];
-        s[0] = (s[0] ^ c[0]) >>> 0; s[1] = (s[1] ^ c[1]) >>> 0;
-        s[2] = (s[2] ^ c[2]) >>> 0; s[3] = (s[3] ^ c[3]) >>> 0;
-        s[4] = (s[4] ^ c[4]) >>> 0; s[5] = (s[5] ^ c[5]) >>> 0;
-        s[6] = (s[6] ^ c[6]) >>> 0; s[7] = (s[7] ^ c[7]) >>> 0;
+        if ((r & 1) === 0) {
+            // G_Mix，旋转加法绑定
+            t0 = addU32(t0, rotr32(t2, GM_R5)); t1 = addU32(t1, rotr32(t3, GM_R5));
+            t6 = (t6 ^ t0) >>> 0; t7 = (t7 ^ t1) >>> 0;
+            t6 = rotr32(t6, GM_R1); t7 = rotr32(t7, GM_R1);
+            t4 = addU32(t4, rotr32(t6, GM_R6)); t5 = addU32(t5, rotr32(t7, GM_R6));
+            t2 = (t2 ^ t4) >>> 0; t3 = (t3 ^ t5) >>> 0;
+            t2 = rotr32(t2, GM_R2); t3 = rotr32(t3, GM_R2);
+            t0 = (t0 ^ rotr32(t4, GM_R9)) >>> 0; t1 = (t1 ^ rotr32(t5, GM_R9)) >>> 0;
+            t0 = addU32(t0, rotr32(t2, GM_R7)); t1 = addU32(t1, rotr32(t3, GM_R7));
+            t6 = (t6 ^ t0) >>> 0; t7 = (t7 ^ t1) >>> 0;
+            t6 = rotr32(t6, GM_R3); t7 = rotr32(t7, GM_R3);
+            t4 = addU32(t4, rotr32(t6, GM_R8)); t5 = addU32(t5, rotr32(t7, GM_R8));
+            t2 = (t2 ^ t4) >>> 0; t3 = (t3 ^ t5) >>> 0;
+            t2 = rotr32(t2, GM_R4); t3 = rotr32(t3, GM_R4);
+        } else {
+            // H_Mix，辅助扩散，跟 G_Mix 结构一样但旋转量不同
+            t0 = addU32(t0, rotr32(t2, HM_R5)); t1 = addU32(t1, rotr32(t3, HM_R5));
+            t6 = (t6 ^ t0) >>> 0; t7 = (t7 ^ t1) >>> 0;
+            t6 = rotr32(t6, HM_R1); t7 = rotr32(t7, HM_R1);
+            t4 = addU32(t4, rotr32(t6, HM_R6)); t5 = addU32(t5, rotr32(t7, HM_R6));
+            t2 = (t2 ^ t4) >>> 0; t3 = (t3 ^ t5) >>> 0;
+            t2 = rotr32(t2, HM_R2); t3 = rotr32(t3, HM_R2);
+            t0 = (t0 ^ rotr32(t4, HM_R9)) >>> 0; t1 = (t1 ^ rotr32(t5, HM_R9)) >>> 0;
+            t0 = addU32(t0, rotr32(t2, HM_R7)); t1 = addU32(t1, rotr32(t3, HM_R7));
+            t6 = (t6 ^ t0) >>> 0; t7 = (t7 ^ t1) >>> 0;
+            t6 = rotr32(t6, HM_R3); t7 = rotr32(t7, HM_R3);
+            t4 = addU32(t4, rotr32(t6, HM_R8)); t5 = addU32(t5, rotr32(t7, HM_R8));
+            t2 = (t2 ^ t4) >>> 0; t3 = (t3 ^ t5) >>> 0;
+            t2 = rotr32(t2, HM_R4); t3 = rotr32(t3, HM_R4);
+        }
+
+        // ShiftRows，单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
+        let tt = t0; t0 = t2; t2 = t7; t7 = t1;
+        t1 = t5; t5 = t4; t4 = t3; t3 = t6; t6 = tt;
+
+        // 白化字注入：前半用 wLo、注入序号 3r；后半用 wHi、注入序号 5r
+        const rc = roundConstants[r];
+        const kin = r < 8 ? wLo : wHi;
+        const ki = r < 8 ? 3 * r : 5 * (r - 8);
+        t0 = addU32(t0, (kin[ki & 7] ^ rc[0]) >>> 0);
+        t1 = addU32(t1, (kin[(ki + 1) & 7] ^ rc[1]) >>> 0);
+        t2 = addU32(t2, (kin[(ki + 2) & 7] ^ rc[2]) >>> 0);
+        t3 = addU32(t3, (kin[(ki + 3) & 7] ^ rc[3]) >>> 0);
+        t4 = addU32(t4, (kin[(ki + 4) & 7] ^ rc[4]) >>> 0);
+        t5 = addU32(t5, (kin[(ki + 5) & 7] ^ rc[5]) >>> 0);
+        t6 = addU32(t6, (kin[(ki + 6) & 7] ^ rc[6]) >>> 0);
+        t7 = addU32(t7, (kin[(ki + 7) & 7] ^ rc[7]) >>> 0);
     }
 
-    // Davies-Meyer 前馈
-    state[0] = addU32((s[0] ^ o0) >>> 0, m0); state[1] = addU32((s[1] ^ o1) >>> 0, m1);
-    state[2] = addU32((s[2] ^ o2) >>> 0, m2); state[3] = addU32((s[3] ^ o3) >>> 0, m3);
-    state[4] = addU32((s[4] ^ o4) >>> 0, m4); state[5] = addU32((s[5] ^ o5) >>> 0, m5);
-    state[6] = addU32((s[6] ^ o6) >>> 0, m6); state[7] = addU32((s[7] ^ o7) >>> 0, m7);
+    // 前馈：加密结果与（旧链值 + 前馈常数）异或，链值不可由摘要反推
+    state[0] = (t0 ^ addU32(o0, hashFeedConst[0])) >>> 0;
+    state[1] = (t1 ^ addU32(o1, hashFeedConst[1])) >>> 0;
+    state[2] = (t2 ^ addU32(o2, hashFeedConst[2])) >>> 0;
+    state[3] = (t3 ^ addU32(o3, hashFeedConst[3])) >>> 0;
+    state[4] = (t4 ^ addU32(o4, hashFeedConst[4])) >>> 0;
+    state[5] = (t5 ^ addU32(o5, hashFeedConst[5])) >>> 0;
+    state[6] = (t6 ^ addU32(o6, hashFeedConst[6])) >>> 0;
+    state[7] = (t7 ^ addU32(o7, hashFeedConst[7])) >>> 0;
 }
 
 // 哈希
 
-// 流式哈希
+// 树形哈希：1 KiB chunk 内部顺序压缩，chunk 之间二进制树合并
+const HASH_CHUNK_SIZE = 1024;
+
+// 哈希压缩块尺寸（64 字节），HMAC 的密钥块按这个长度补零
+const HASH_BLOCK_SIZE = 64;
+
+// 三个域分离 IV：基础 IV 分别异或 chunk/parent/root 固定常数
+const HASH_IV_CHUNK = new Uint32Array([
+    0xF43E9FDE, 0xC42DD290, 0xCFF23312, 0xF9A23D0E,
+    0x4A8967EC, 0x579B45DD, 0x9A6813C0, 0x9952632C,
+]);
+const HASH_IV_PARENT = new Uint32Array([
+    0x4E368CEF, 0x3EC4A656, 0x2F77795C, 0xA63F867E,
+    0xF5076A5D, 0xB29A595C, 0x17AD2333, 0xB7AEA190,
+]);
+const HASH_IV_ROOT = new Uint32Array([
+    0x2F21C781, 0x83B7BDF2, 0x823A95BD, 0x91A6F956,
+    0x91A27BC8, 0x52793851, 0x20070C1E, 0xEEA7C40E,
+]);
+
+function hashCvToBytes(cv, out, off) {
+    for (let i = 0; i < 8; i++) writeU32LE(out, off + i * 4, cv[i]);
+}
+
+// 一个 chunk 的链值：chunk 索引和字节长度异或进 chunk IV
+// words 是小端平台下的 32 位视图，传入时整块消息直接按字读取
+function hashChunkCv(data, index, words) {
+    const st = new Uint32Array(HASH_IV_CHUNK);
+    st[0] ^= index >>> 0;
+    st[1] ^= (index / 4294967296) >>> 0;
+    // Uint8Array 长度不超过 2^32-1，长度高位恒为 0
+    st[2] ^= data.length >>> 0;
+
+    if (data.length === 0) {
+        arxCompress(st, new Uint8Array(64), true);
+        return st;
+    }
+
+    // 完整 chunk 是主热点：下一块的白化字提前算，与当前块压缩错开，
+    // 双缓冲按奇偶下标轮换，免去每块复制白化字
+    if (data.length === HASH_CHUNK_SIZE) {
+        const bufsLo = hashKeyBufsLo, bufsHi = hashKeyBufsHi;
+        let cur = 0;
+        if (words) arxKeyMapWordsAt(words, 0, bufsLo[0], bufsHi[0]);
+        else arxKeyMapAt(data, 0, bufsLo[0], bufsHi[0]);
+        for (let b = 0; b < HASH_CHUNK_SIZE / 64; b++) {
+            const last = b === HASH_CHUNK_SIZE / 64 - 1;
+            if (!last) {
+                if (words) arxKeyMapWordsAt(words, (b + 1) * 16, bufsLo[cur ^ 1], bufsHi[cur ^ 1]);
+                else arxKeyMapAt(data, (b + 1) * 64, bufsLo[cur ^ 1], bufsHi[cur ^ 1]);
+            }
+            arxCompressWithW(st, bufsLo[cur], bufsHi[cur], last);
+            if (!last) cur ^= 1;
+        }
+        return st;
+    }
+
+    // 按 64 字节块顺序压缩，尾块补零；真实长度已绑进 chunk IV
+    const blocks = Math.ceil(data.length / 64);
+    for (let b = 0; b < blocks; b++) {
+        const off = b * 64;
+        const last = b + 1 === blocks;
+        if (off + 64 <= data.length) {
+            arxCompress(st, data.subarray(off, off + 64), last);
+        } else {
+            const tail = new Uint8Array(64);
+            tail.set(data.subarray(off));
+            arxCompress(st, tail, last);
+        }
+    }
+    return st;
+}
+
+// 父节点：左右链值做域分离压缩，子树起点/块数异或进 parent IV
+function hashParentCv(left, right, start, count) {
+    const st = new Uint32Array(HASH_IV_PARENT);
+    st[0] ^= start >>> 0;
+    st[1] ^= (start / 4294967296) >>> 0;
+    st[2] ^= count >>> 0;
+    st[3] ^= (count / 4294967296) >>> 0;
+
+    const block = new Uint8Array(64);
+    hashCvToBytes(left, block, 0);
+    hashCvToBytes(right, block, 32);
+
+    arxCompress(st, block, true);
+    return st;
+}
+
+// 流式哈希，跟 Go 的 Hash 结构对应
 class Hash {
     constructor() {
-        this.state = new Uint32Array(ARX_INIT_STATE);
-        this.buf = new Uint8Array(32);
+        this.buf = new Uint8Array(HASH_CHUNK_SIZE);
+        this.bufWords = IS_LITTLE_ENDIAN
+            ? new Uint32Array(this.buf.buffer, this.buf.byteOffset, HASH_CHUNK_SIZE >> 2)
+            : null;
         this.bufLen = 0;
-        this.total = 0n;
+        this.totalBytes = 0n;
+        this.chunkIndex = 0;
+        this.stack = [];
     }
 
     write(data) {
         data = toBytesStrict(data, '哈希输入');
-        const n = data.length;
-        this.total += BigInt(n);
+        this.totalBytes += BigInt(data.length);
 
-        // 先把缓冲区填满
-        if (this.bufLen > 0) {
-            let copied = 32 - this.bufLen;
-            if (copied > n) copied = n;
-            this.buf.set(data.subarray(0, copied), this.bufLen);
-            this.bufLen += copied;
-            data = data.subarray(copied);
-            if (this.bufLen < 32) return this;
-            arxCompress(this.state, this.buf, false);
-            this.bufLen = 0;
-        }
-
-        // 整块直接压缩
         let off = 0;
-        while (off + 32 <= data.length) {
-            arxCompress(this.state, data.subarray(off, off + 32), false);
-            off += 32;
-        }
+        while (off < data.length) {
+            const space = HASH_CHUNK_SIZE - this.bufLen;
+            const take = Math.min(space, data.length - off);
+            this.buf.set(data.subarray(off, off + take), this.bufLen);
+            this.bufLen += take;
+            off += take;
 
-        // 尾部存到缓冲区
-        if (off < data.length) {
-            this.buf.set(data.subarray(off), 0);
-            this.bufLen = data.length - off;
+            if (this.bufLen === HASH_CHUNK_SIZE) {
+                const cv = hashChunkCv(this.buf, this.chunkIndex, this.bufWords);
+                this.pushCv(cv, this.chunkIndex);
+                this.chunkIndex += 1;
+                this.bufLen = 0;
+            }
         }
         return this;
     }
 
-    // 算出最终摘要，长度域是小端的，跟标准 SHA-256 不一样
+    // 压入一个 chunk 链值，凑满同高度的两棵子树就合并
+    pushCv(cv, start) {
+        this.stack.push({ cv, start, count: 1 });
+        while (this.stack.length >= 2) {
+            const right = this.stack[this.stack.length - 1];
+            const left = this.stack[this.stack.length - 2];
+            if (left.count !== right.count) break;
+
+            const parent = hashParentCv(left.cv, right.cv, left.start, left.count + right.count);
+            this.stack.pop();
+            this.stack[this.stack.length - 1] = {
+                cv: parent,
+                start: left.start,
+                count: left.count + right.count,
+            };
+        }
+    }
+
+    clone() {
+        const c = new Hash();
+        c.buf.set(this.buf);
+        c.bufLen = this.bufLen;
+        c.totalBytes = this.totalBytes;
+        c.chunkIndex = this.chunkIndex;
+        c.stack = this.stack.map(n => ({
+            cv: new Uint32Array(n.cv),
+            start: n.start,
+            count: n.count,
+        }));
+        return c;
+    }
+
+    // 从栈顶向右折叠成根
+    treeRoot() {
+        let root = this.stack.pop();
+        while (this.stack.length > 0) {
+            const left = this.stack.pop();
+            const parent = hashParentCv(left.cv, root.cv, left.start, left.count + root.count);
+            root = { cv: parent, start: left.start, count: left.count + root.count };
+        }
+        return root.cv;
+    }
+
+    // 算出最终摘要：处理剩余 chunk，折叠树，再做根域分离
     sum() {
-        const state = new Uint32Array(this.state);
+        const c = this.clone();
 
-        const dataLen = this.bufLen;
-        let padNeed = 32 - (dataLen % 32);
-        if (padNeed < 9) padNeed += 32;  // 至少要放 1 字节 0x80 加 8 字节长度
-
-        const padded = new Uint8Array(64);  // 最多 64 字节就够
-        padded.set(this.buf.subarray(0, dataLen), 0);
-        padded[dataLen] = 0x80;
-        // 比特长度，小端存放
-        writeU64LE(padded, dataLen + padNeed - 8, this.total * 8n);
-
-        const totalBlockBytes = dataLen + padNeed;
-        for (let i = 0; i < totalBlockBytes; i += 32) {
-            // 最后一个填充块带封口标志，标记这是消息末尾
-            const last = i + 32 >= totalBlockBytes;
-            arxCompress(state, padded.subarray(i, i + 32), last);
+        if (c.bufLen > 0) {
+            const cv = hashChunkCv(c.buf.subarray(0, c.bufLen), c.chunkIndex);
+            c.pushCv(cv, c.chunkIndex);
+            c.chunkIndex += 1;
+        } else if (c.chunkIndex === 0) {
+            // 空输入也占一个长度 0 的 chunk
+            const cv = hashChunkCv(new Uint8Array(0), 0);
+            c.pushCv(cv, 0);
+            c.chunkIndex = 1;
         }
 
+        const rootCv = c.treeRoot();
+        // 根块 = 根链值 32 字节 + 32 字节零；零半的白化字是固定常量
+        const rootBytes = new Uint8Array(64);
+        hashCvToBytes(rootCv, rootBytes, 0);
+
+        // chunk 总数和总字节数异或进 root IV
+        const st = new Uint32Array(HASH_IV_ROOT);
+        st[0] ^= c.chunkIndex >>> 0;
+        st[1] ^= (c.chunkIndex / 4294967296) >>> 0;
+        st[2] ^= Number(c.totalBytes & 0xffffffffn);
+        st[3] ^= Number((c.totalBytes >> 32n) & 0xffffffffn);
+        arxCompress(st, rootBytes, true);
+
         const out = new Uint8Array(32);
-        for (let i = 0; i < 8; i++) writeU32LE(out, i * 4, state[i]);
+        hashCvToBytes(st, out, 0);
         return out;
     }
 }
@@ -629,40 +848,46 @@ function hashSum(data) {
 
 // HMAC
 
-// HMAC 用两把带密钥的 Hash：inner 把 ipad 异或到初始状态，outer 把 opad 异或到初始状态
-function hmacCompute(key, data) {
-    // 字符串参数按 UTF-8 编码成字节
-    key = toBytesStrict(key, 'HMAC 密钥');
-    data = toBytesStrict(data, 'HMAC 数据');
-    const k = new Uint8Array(32);
-    if (key.length > 32) {
-        // 长密钥先哈希
-        const hashed = hashSum(key);
-        k.set(hashed);
+// HMAC 密钥规范化：超过压缩块长先哈希，再右侧补零到 64 字节，得到 ipad/opad 两把填充密钥
+function hmacPads(key) {
+    const k = new Uint8Array(HASH_BLOCK_SIZE);
+    if (key.length > HASH_BLOCK_SIZE) {
+        k.set(hashSum(key));
     } else {
         k.set(key);
     }
-
-    const ipad = new Uint8Array(32), opad = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) {
+    const ipad = new Uint8Array(HASH_BLOCK_SIZE);
+    const opad = new Uint8Array(HASH_BLOCK_SIZE);
+    for (let i = 0; i < HASH_BLOCK_SIZE; i++) {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5C;
     }
+    wipe(k);
+    return { ipad, opad };
+}
 
-    // inner：ipad 异或到初始状态，再写入 data
+// 标准 RFC 2104：密钥块补零到压缩块大小（64 字节），
+// inner 先写 (K⊕ipad) 整块再写消息，outer 先写 (K⊕opad) 整块再写 inner 摘要
+function hmacCompute(key, data) {
+    // 字符串参数按 UTF-8 编码成字节，跟其他语言 []byte 语义对齐
+    key = toBytesStrict(key, 'HMAC 密钥');
+    data = toBytesStrict(data, 'HMAC 数据');
+    const { ipad, opad } = hmacPads(key);
+
+    // inner：H((K⊕ipad) || data)，ipad 整块作为第一条消息进压缩函数
     const innerH = new Hash();
-    for (let i = 0; i < 8; i++) innerH.state[i] = (innerH.state[i] ^ readU32LE(ipad, i * 4)) >>> 0;
+    innerH.write(ipad);
     innerH.write(data);
     const innerHash = innerH.sum();
 
-    // outer：opad 异或到初始状态，再写入 innerHash
+    // outer：H((K⊕opad) || innerHash)，opad 整块作为第一条消息进压缩函数
     const outerH = new Hash();
-    for (let i = 0; i < 8; i++) outerH.state[i] = (outerH.state[i] ^ readU32LE(opad, i * 4)) >>> 0;
+    outerH.write(opad);
     outerH.write(innerHash);
     const result = outerH.sum();
 
-    // 归一化后的密钥和两把填充密钥用完就抹掉
-    wipe(k, ipad, opad);
+    // 两把填充密钥用完就抹掉
+    wipe(ipad, opad);
     return result;
 }
 
@@ -718,14 +943,15 @@ function hkdf(ikm, salt, info, length) {
 
 // PBKDF2 密码基密钥派生，块索引按 RFC 2898 用大端序
 function pbkdf2(password, salt, iterations, keyLen) {
-    // 字符串参数按 UTF-8 编码成字节
+    // 字符串参数按 UTF-8 编码成字节，跟其他语言 []byte 语义对齐
     password = toBytesStrict(password, '口令');
     salt = toBytes(salt);
     if (salt === undefined || salt === null) salt = new Uint8Array(0);
     else salt = toBytesStrict(salt, 'salt');
-    // 迭代次数必须是有限整数：NaN 会退化成只迭代一次，Infinity 会让循环永不结束
+    // 迭代次数必须是有限整数：NaN 会绕过 `< 1` 退化成只迭代一次，Infinity 会让循环永不结束；
+    // 上限与 C++ 版的 int 语义对齐（2^31-1），超出后各端行为会分叉
     requireSafeInt(iterations, 'PBKDF2 迭代次数', 1, 0x7fffffff);
-    // 输出长度上限防超大 keyLen 直接把内存吃爆
+    // 输出长度上限与 C++ 版一致（int 最大值减一块取整余量），防止超大 keyLen 直接把内存吃爆
     requireSafeInt(keyLen, 'PBKDF2 输出长度', 1, 0x7ffffff0);
     if (password.length === 0) throw new Error('PBKDF2: 口令不能为空');
 
@@ -762,7 +988,7 @@ function pbkdf2(password, salt, iterations, keyLen) {
 
 // BLAKE3 风格的派生：context + 0x00 + keyMaterial 哈希后再 CTR 扩展
 function deriveKey(context, keyMaterial, length) {
-    // NaN/小数长度会静默返回空数组，这里一律拒绝
+    // 输出长度必须是有界安全整数，NaN/小数一律拒绝；0 表示调用方明确不要输出
     requireSafeInt(length, 'DeriveKey 输出长度', 0, 0x7fffffff);
     if (length === 0) return new Uint8Array(0);
 
@@ -780,54 +1006,20 @@ function deriveKey(context, keyMaterial, length) {
 
     if (length <= 32) return baseKey.subarray(0, length);
 
-    // 超过 32 字节用 CTR 扩展，零nonce
+    // 超过 32 字节用 CTR 扩展，零nonce；按 64KB 一段生成，避免为整个长度再分配一份零缓冲
     const nonce = new Uint8Array(NONCE_SIZE);
-    const zeros = new Uint8Array(length);
-    const out = ctrCrypt(baseKey, nonce, zeros);
+    const cipher = new BlockCipher(baseKey);
+    const ctr = new CtrState(cipher, nonce, 0);
+    const zeros = new Uint8Array(Math.min(65536, length));
+    const out = new Uint8Array(length);
+    let done = 0;
+    while (done < length) {
+        const n = Math.min(zeros.length, length - done);
+        out.set(ctr.crypt(zeros.subarray(0, n)), done);
+        done += n;
+    }
+    cipher.zeroize();
     wipe(baseKey);
-    return out;
-}
-
-// CTR 模式
-
-// CTR 批量处理，nonce 为 24 字节，内部计数器从 0 开始递增，加解密同一个操作
-function ctrCrypt(key, nonce, data) {
-    // 校验放在空数据早退之前：否则非法密钥/nonce 会被"空输入"放过，各端行为不一致
-    key = toBytesStrict(key, '密钥');
-    nonce = toBytesStrict(nonce, 'nonce');
-    data = toBytesStrict(data, '数据');
-    if (nonce.length !== NONCE_SIZE) throw new Error(`CTR: nonce 必须 ${NONCE_SIZE} 字节`);
-    if (data.length === 0) return new Uint8Array(0);
-    const c = new BlockCipher(key);
-    const out = new Uint8Array(data.length);
-
-    // 内部构造32字节counter块：前24字节nonce + 后8字节计数器初值0
-    const ctrBuf = new Uint8Array(32);
-    ctrBuf.set(nonce, 0);
-    // 计数器拆成两个 32 位半字，低位溢出进位到高位，省掉内层的 BigInt 运算
-    let lo = 0, hi = 0;
-
-    let offset = 0;
-    const ks = new Uint8Array(32);
-    while (offset + 32 <= data.length) {
-        writeU32LE(ctrBuf, 24, lo);
-        writeU32LE(ctrBuf, 28, hi);
-        c.encryptBlock(ctrBuf, ks);
-        for (let i = 0; i < 32; i++) out[offset + i] = data[offset + i] ^ ks[i];
-        lo = (lo + 1) >>> 0;
-        if (lo === 0) hi = (hi + 1) >>> 0;
-        offset += 32;
-    }
-    // 尾部不足一块
-    if (offset < data.length) {
-        writeU32LE(ctrBuf, 24, lo);
-        writeU32LE(ctrBuf, 28, hi);
-        c.encryptBlock(ctrBuf, ks);
-        const remain = data.length - offset;
-        for (let i = 0; i < remain; i++) out[offset + i] = data[offset + i] ^ ks[i];
-    }
-
-    c.zeroize();
     return out;
 }
 
@@ -850,12 +1042,25 @@ function cbcEncrypt(key, iv, plaintext) {
     const fullBlocks = Math.floor(plaintext.length / 32);
     const lastLen = plaintext.length - fullBlocks * 32;
 
-    // 完整块
+    // 完整块：直接按字读出明文异或 prev，写回密文并更新 prev，省掉每块 subarray 视图
     const blk = new Uint8Array(32);
     for (let b = 0; b < fullBlocks; b++) {
-        for (let i = 0; i < 32; i++) blk[i] = plaintext[b * 32 + i] ^ prev[i];
-        c.encryptBlock(blk, out.subarray(b * 32, b * 32 + 32));
-        prev.set(out.subarray(b * 32, b * 32 + 32));
+        const o = b * 32;
+        encryptBlockInlineRef(c,
+            (readU32LE(plaintext, o) ^ readU32LE(prev, 0)) >>> 0,
+            (readU32LE(plaintext, o + 4) ^ readU32LE(prev, 4)) >>> 0,
+            (readU32LE(plaintext, o + 8) ^ readU32LE(prev, 8)) >>> 0,
+            (readU32LE(plaintext, o + 12) ^ readU32LE(prev, 12)) >>> 0,
+            (readU32LE(plaintext, o + 16) ^ readU32LE(prev, 16)) >>> 0,
+            (readU32LE(plaintext, o + 20) ^ readU32LE(prev, 20)) >>> 0,
+            (readU32LE(plaintext, o + 24) ^ readU32LE(prev, 24)) >>> 0,
+            (readU32LE(plaintext, o + 28) ^ readU32LE(prev, 28)) >>> 0,
+            blk);
+        for (let w = 0; w < 8; w++) {
+            const v = readU32LE(blk, w * 4);
+            writeU32LE(out, o + w * 4, v);
+            writeU32LE(prev, w * 4, v);
+        }
     }
 
     // 最后一块带 PKCS#7 填充，空数据也要加一个完整块
@@ -890,16 +1095,23 @@ function cbcDecrypt(key, iv, ciphertext) {
     prev.set(iv);
     const dec = new Uint8Array(32);
     for (let b = 0; b < blocks; b++) {
-        c.decryptBlock(ciphertext.subarray(b * 32, b * 32 + 32), dec);
-        for (let i = 0; i < 32; i++) out[b * 32 + i] = dec[i] ^ prev[i];
-        prev.set(ciphertext.subarray(b * 32, b * 32 + 32));
+        const o = b * 32;
+        decryptBlockInlineRef(c,
+            readU32LE(ciphertext, o), readU32LE(ciphertext, o + 4),
+            readU32LE(ciphertext, o + 8), readU32LE(ciphertext, o + 12),
+            readU32LE(ciphertext, o + 16), readU32LE(ciphertext, o + 20),
+            readU32LE(ciphertext, o + 24), readU32LE(ciphertext, o + 28),
+            dec);
+        for (let w = 0; w < 8; w++) {
+            writeU32LE(out, o + w * 4, (readU32LE(dec, w * 4) ^ readU32LE(prev, w * 4)) >>> 0);
+            writeU32LE(prev, w * 4, readU32LE(ciphertext, o + w * 4));
+        }
     }
 
     // 常量时间校验 PKCS#7 填充
     const lastOff = (blocks - 1) * 32;
     const padLen = out[lastOff + 31];
-    const pad = padLen >>> 0;
-    let bad = ((((pad - 1) >>> 31) | ((32 - pad) >>> 31)) & 1);
+    let bad = ((((padLen - 1) >>> 31) | ((32 - padLen) >>> 31)) & 1);
     for (let i = 0; i < 32; i++) {
         const b = out[lastOff + 31 - i];
         const idxDiff = (padLen - i - 1) | 0;  // 转成有符号 32 位
@@ -1015,7 +1227,8 @@ function xtsProcess(c1, c2, data, sector, encrypt) {
     return out;
 }
 
-// XTS 扇区号是 uint64：负数和超范围值会被二进制补码悄悄回绕成另一个扇区号，直接拒绝
+// XTS 扇区号是 uint64：Number 必须是安全整数，BigInt 要求落在 uint64 内。
+// 负数和超范围值会被二进制补码悄悄回绕成另一个扇区号，直接拒绝
 function requireSector(sector) {
     if (typeof sector === 'bigint') {
         if (sector < 0n || sector > 0xffffffffffffffffn) {
@@ -1027,43 +1240,11 @@ function requireSector(sector) {
     return BigInt(sector);
 }
 
-// XTS 加密
-function xtsEncrypt(key1, key2, sector, plaintext) {
-    key1 = toBytesStrict(key1, '密钥1');
-    key2 = toBytesStrict(key2, '密钥2');
-    plaintext = toBytesStrict(plaintext, '明文');
-    sector = requireSector(sector);
-    if (plaintext.length < BLOCK_SIZE) {
-        throw new Error(`XTS: 数据至少要 ${BLOCK_SIZE} 字节`);
-    }
-    const c1 = new BlockCipher(key1);
-    const c2 = new BlockCipher(key2);
-    const result = xtsProcess(c1, c2, plaintext, sector, true);
-    c1.zeroize();
-    c2.zeroize();
-    return result;
-}
-
-// XTS 解密
-function xtsDecrypt(key1, key2, sector, ciphertext) {
-    key1 = toBytesStrict(key1, '密钥1');
-    key2 = toBytesStrict(key2, '密钥2');
-    ciphertext = toBytesStrict(ciphertext, '密文');
-    sector = requireSector(sector);
-    if (ciphertext.length < BLOCK_SIZE) {
-        throw new Error(`XTS: 数据至少要 ${BLOCK_SIZE} 字节`);
-    }
-    const c1 = new BlockCipher(key1);
-    const c2 = new BlockCipher(key2);
-    const result = xtsProcess(c1, c2, ciphertext, sector, false);
-    c1.zeroize();
-    c2.zeroize();
-    return result;
-}
 
 // AEAD
 
-// 从主密钥和 nonce 派生加密密钥和认证密钥，nonce 当 HKDF 的 salt
+// 从主密钥和 nonce 派生加密密钥和认证密钥
+// nonce 当 HKDF 的 salt，不同 nonce 派生出完全独立的子密钥
 function deriveAEADKeys(master, nonce) {
     const prk = hkdfExtract(master, nonce);
     const encKey = hkdfExpand(prk, new TextEncoder().encode('aead-key'), 32);
@@ -1084,113 +1265,969 @@ function aeadComputeTag(macKey, aad, ct) {
     return fullTag.subarray(0, 16);
 }
 
-// AEAD 加密，输出 ciphertext || tag
-function aeadEncrypt(key, nonce, plaintext, ad) {
-    key = toBytesStrict(key, '密钥');
-    nonce = toBytesStrict(nonce, 'nonce');
-    plaintext = toBytesStrict(plaintext, '明文');
-    if (key.length !== KEY_SIZE) throw new Error(`AEAD: 密钥必须 ${KEY_SIZE} 字节`);
-    if (nonce.length !== NONCE_SIZE) throw new Error(`AEAD: nonce 必须 ${NONCE_SIZE} 字节`);
-    ad = ad === undefined || ad === null ? new Uint8Array(0) : toBytesStrict(ad, '附加数据');
 
-    const { encKey, macKey } = deriveAEADKeys(key, nonce);
-    try {
-        // CTR 加密，nonce 当计数器块前 24 字节，后 8 字节从 0 开始
-        const ciphertext = ctrCrypt(encKey, nonce, plaintext);
 
-        // 算认证标签
-        const tag = aeadComputeTag(macKey, ad, ciphertext);
+// ==================== 统一对外接口 ====================
+// 对外只有 execute 和 begin 两个入口，算法、参数、数据来源都放进一个请求对象，
+// 内部按算法能力选择一次性或分块，调用方不需要关心该用哪种接口。
 
-        const out = new Uint8Array(ciphertext.length + 16);
-        out.set(ciphertext, 0);
-        out.set(tag, ciphertext.length);
+const ALG_BLOCK = 1;
+const ALG_CTR = 2;
+const ALG_CBC = 3;
+const ALG_XTS = 4;
+const ALG_AEAD = 5;
+const ALG_HASH = 6;
+const ALG_XOF = 7;
+const ALG_MAC = 8;
+const ALG_KDF = 9;
+const ALG_RANDOM = 10;
+
+const MODE_DEFAULT = 0;
+const MODE_ENCRYPT = 1;
+const MODE_DECRYPT = 2;
+const MODE_SEAL = 3;
+const MODE_OPEN = 4;
+const MODE_HKDF = 1;
+const MODE_PBKDF2 = 2;
+const MODE_DERIVE = 3;
+const MODE_RANDOM_BYTES = 1;
+const MODE_RANDOM_NONCE = 2;
+const MODE_RANDOM_HEALTH = 3;
+
+const CODE_OK = 0;
+const CODE_AUTH_FAIL = 1;
+const CODE_ARG = -1;
+const CODE_IO = -2;
+const CODE_BUFFER = -3;
+const CODE_RANGE = -4;
+const CODE_STATE = -5;
+const CODE_UNSUPPORTED = -6;
+const CODE_DATA = -7;
+
+const EMPTY_BYTES = new Uint8Array(0);
+
+function asBytes(value) {
+    if (value === undefined || value === null) return EMPTY_BYTES;
+    return toBytesStrict(value, '请求字段');
+}
+
+// 统一输出，内存和回调走同一套计数
+function makeSink(sink) {
+    const mem = sink && sink.mem ? sink.mem : null;
+    const write = sink && typeof sink.write === 'function' ? sink.write : null;
+    return {
+        mem,
+        write,
+        written: 0,
+        writeBytes(bytes) {
+            if (bytes.length === 0) return true;
+            if (mem) {
+                if (this.written + bytes.length > mem.length) return false;
+                mem.set(bytes, this.written);
+            } else if (write) {
+                write(bytes);
+            } else {
+                return false;
+            }
+            this.written += bytes.length;
+            return true;
+        }
+    };
+}
+
+// 逐个交出数据块：内存源只交一次，回调源读到 null 或空数组为止
+function feedSource(src, onChunk) {
+    if (src && src.mem) {
+        if (src.mem.length > 0) onChunk(src.mem);
+        return true;
+    }
+    if (src && typeof src.read === 'function') {
+        while (true) {
+            const chunk = src.read();
+            if (chunk === undefined || chunk === null) break;
+            const bytes = toBytesStrict(chunk, '读取数据');
+            if (bytes.length === 0) break;
+            onChunk(bytes);
+        }
+        return true;
+    }
+    return false;
+}
+
+// CTR 状态，计数器从任意块开始，块内可跳过若干字节
+class CtrState {
+    constructor(cipher, nonce, offset) {
+        this.cipher = cipher;
+        this.n0 = readU32LE(nonce, 0);
+        this.n1 = readU32LE(nonce, 4);
+        this.n2 = readU32LE(nonce, 8);
+        this.n3 = readU32LE(nonce, 12);
+        this.n4 = readU32LE(nonce, 16);
+        this.n5 = readU32LE(nonce, 20);
+        const base = BigInt(Math.floor(offset / 32));
+        this.lo = Number(base & 0xffffffffn) >>> 0;
+        this.hi = Number((base >> 32n) & 0xffffffffn) >>> 0;
+        this.ks = new Uint8Array(32);
+        this.ksPos = 32;
+        // 起始位置在块内时，先生成这一块的密钥流，后续分片接着用
+        const skip = offset % 32;
+        if (skip !== 0) {
+            this.nextKeystream(this.ks);
+            this.ksPos = skip;
+        }
+    }
+
+    nextKeystream(ks) {
+        encryptBlockInlineRef(this.cipher, this.n0, this.n1, this.n2, this.n3,
+                              this.n4, this.n5, this.lo, this.hi, ks);
+        this.lo = (this.lo + 1) >>> 0;
+        if (this.lo === 0) this.hi = (this.hi + 1) >>> 0;
+    }
+
+    crypt(data) {
+        const out = new Uint8Array(data.length);
+        let pos = 0;
+        while (pos < data.length) {
+            if (this.ksPos >= 32) {
+                this.nextKeystream(this.ks);
+                this.ksPos = 0;
+            }
+            const n = Math.min(32 - this.ksPos, data.length - pos);
+            for (let i = 0; i < n; i++) {
+                out[pos + i] = data[pos + i] ^ this.ks[this.ksPos + i];
+            }
+            this.ksPos += n;
+            pos += n;
+        }
         return out;
-    } finally {
-        // 子密钥是一次性的，出函数就抹掉
-        wipe(encKey, macKey);
     }
 }
 
-// AEAD 解密，输入是 ciphertext || tag，验证不过抛异常
-function aeadDecrypt(key, nonce, ciphertextWithTag, ad) {
-    key = toBytesStrict(key, '密钥');
-    nonce = toBytesStrict(nonce, 'nonce');
-    ciphertextWithTag = toBytesStrict(ciphertextWithTag, '密文');
-    if (key.length !== KEY_SIZE) throw new Error(`AEAD: 密钥必须 ${KEY_SIZE} 字节`);
-    if (nonce.length !== NONCE_SIZE) throw new Error(`AEAD: nonce 必须 ${NONCE_SIZE} 字节`);
-    if (ciphertextWithTag.length < 16) throw new Error('AEAD: 数据太短');
-    ad = ad === undefined || ad === null ? new Uint8Array(0) : toBytesStrict(ad, '附加数据');
+// 连续完整块的 XTS 处理，tweak 推进到下一个块
+function xtsCryptBlocks(c1, tweak, data, out, inOff, outOff, blocks, encrypt) {
+    const blk = new Uint8Array(32);
+    for (let b = 0; b < blocks; b++) {
+        const iOff = inOff + b * 32;
+        const oOff = outOff + b * 32;
+        for (let i = 0; i < 32; i++) blk[i] = data[iOff + i] ^ tweak[i];
+        if (encrypt) c1.encryptBlock(blk, blk);
+        else c1.decryptBlock(blk, blk);
+        for (let i = 0; i < 32; i++) out[oOff + i] = blk[i] ^ tweak[i];
+        gfMul2_256(tweak);
+    }
+}
 
-    const ctLen = ciphertextWithTag.length - 16;
-    const ct = ciphertextWithTag.subarray(0, ctLen);
-    const expectedTag = ciphertextWithTag.subarray(ctLen);
+// XTS 密文窃取，tweak 是最后一个完整块的 tweak
+function xtsStealBlocks(c1, data, out, baseOff, fullBlocks, partial, tweak, encrypt) {
+    const prevOff = baseOff + (fullBlocks - 1) * 32;
+    const lastOff = baseOff + fullBlocks * 32;
 
-    const { encKey, macKey } = deriveAEADKeys(key, nonce);
-    try {
-        // 先验证标签，过了再解密
-        const actualTag = aeadComputeTag(macKey, ad, ct);
-        if (!constantTimeCompare(actualTag, expectedTag)) {
-            throw new Error('AEAD: 认证失败');
+    const Ppartial = new Uint8Array(32);
+    const Pprev = new Uint8Array(32);
+    const CC = new Uint8Array(32);
+    const PP = new Uint8Array(32);
+    Ppartial.set(data.subarray(lastOff, lastOff + partial), 0);
+    Pprev.set(data.subarray(prevOff, prevOff + 32));
+
+    if (encrypt) {
+        CC.set(Pprev);
+        for (let i = 0; i < 32; i++) CC[i] ^= tweak[i];
+        c1.encryptBlock(CC, CC);
+        for (let i = 0; i < 32; i++) CC[i] ^= tweak[i];
+        out.set(CC.subarray(0, partial), lastOff);
+        PP.set(CC.subarray(partial, 32), 0);
+        PP.set(Ppartial.subarray(0, partial), 32 - partial);
+        gfMul2_256(tweak);
+        for (let i = 0; i < 32; i++) PP[i] ^= tweak[i];
+        c1.encryptBlock(PP, PP);
+        for (let i = 0; i < 32; i++) PP[i] ^= tweak[i];
+        out.set(PP, prevOff);
+    } else {
+        const tweakN1 = new Uint8Array(tweak);
+        gfMul2_256(tweakN1);
+
+        const Cpartial = new Uint8Array(32);
+        Cpartial.set(data.subarray(lastOff, lastOff + partial), 0);
+
+        PP.set(data.subarray(prevOff, prevOff + 32));
+        for (let i = 0; i < 32; i++) PP[i] ^= tweakN1[i];
+        c1.decryptBlock(PP, PP);
+        for (let i = 0; i < 32; i++) PP[i] ^= tweakN1[i];
+        out.set(PP.subarray(32 - partial, 32), lastOff);
+
+        CC.set(Cpartial.subarray(0, partial), 0);
+        CC.set(PP.subarray(0, 32 - partial), partial);
+        for (let i = 0; i < 32; i++) CC[i] ^= tweak[i];
+        c1.decryptBlock(CC, CC);
+        for (let i = 0; i < 32; i++) CC[i] ^= tweak[i];
+        out.set(CC, prevOff);
+    }
+}
+
+// HMAC 增量状态，和 hmacCompute 的流程一致
+function makeHmacState(key) {
+    const { ipad, opad } = hmacPads(key);
+    const inner = new Hash();
+    inner.write(ipad);
+    return { inner, opad };
+}
+
+function finishHmacState(state) {
+    const innerHash = state.inner.sum();
+    const outer = new Hash();
+    outer.write(state.opad);
+    outer.write(innerHash);
+    return outer.sum();
+}
+
+// 未填 offset 时按 0 处理，避免 Number(undefined) 变成 NaN
+function requestOffset(req) {
+    return req.offset === undefined ? 0 : Number(req.offset);
+}
+
+// 请求校验，返回 0 表示通过
+function validateRequest(req, requireSource) {
+    if (!req || typeof req !== 'object') return CODE_ARG;
+    const alg = req.alg | 0;
+    const mode = req.mode | 0;
+    if (alg < ALG_BLOCK || alg > ALG_RANDOM) return CODE_ARG;
+
+    const key = asBytes(req.key);
+    const key2 = asBytes(req.key2);
+    const iv = asBytes(req.iv);
+    const tag = asBytes(req.tag);
+    const offset = req.offset === undefined ? 0 : requestOffset(req);
+    if (!Number.isSafeInteger(offset) || offset < 0) return CODE_ARG;
+
+    const dst = req.dst;
+    const hasSink = dst && (dst.mem || typeof dst.write === 'function');
+    if (!hasSink) return CODE_ARG;
+
+    const src = req.src;
+    const hasSource = src && (src.mem !== undefined && src.mem !== null || typeof src.read === 'function');
+    if (requireSource && alg !== ALG_RANDOM && alg !== ALG_KDF && !hasSource) return CODE_ARG;
+
+    // 内存源、内存目标和独立标签缓冲都按字节直接读写，非 Uint8Array 会被当成 0 或直接抛异常
+    if (src && src.mem !== undefined && src.mem !== null && !(src.mem instanceof Uint8Array)) return CODE_ARG;
+    if (dst && dst.mem !== undefined && dst.mem !== null && !(dst.mem instanceof Uint8Array)) return CODE_ARG;
+    if (req.outTag !== undefined && req.outTag !== null && !(req.outTag instanceof Uint8Array)) return CODE_ARG;
+
+    // 输出与输入同一块内存时，只有分组、CTR、XTS 和 CBC 加密允许
+    if (src && src.mem && dst && dst.mem && src.mem === dst.mem) {
+        if (alg === ALG_AEAD || alg === ALG_HASH || alg === ALG_MAC ||
+            alg === ALG_XOF || alg === ALG_KDF) return CODE_ARG;
+        if (alg === ALG_CBC && mode === MODE_DECRYPT) return CODE_ARG;
+    }
+
+    switch (alg) {
+    case ALG_BLOCK:
+        if (mode !== MODE_ENCRYPT && mode !== MODE_DECRYPT) return CODE_ARG;
+        if (key.length !== KEY_SIZE) return CODE_ARG;
+        if (!src || !src.mem || src.mem.length !== BLOCK_SIZE) return CODE_ARG;
+        if (dst.mem && dst.mem.length < BLOCK_SIZE) return CODE_BUFFER;
+        break;
+    case ALG_CTR:
+        if (key.length !== KEY_SIZE || iv.length !== NONCE_SIZE) return CODE_ARG;
+        break;
+    case ALG_CBC:
+        if (mode !== MODE_ENCRYPT && mode !== MODE_DECRYPT) return CODE_ARG;
+        if (key.length !== KEY_SIZE || iv.length !== BLOCK_SIZE) return CODE_ARG;
+        if (offset !== 0) return CODE_UNSUPPORTED;
+        if (src && src.mem && mode === MODE_DECRYPT && src.mem.length % BLOCK_SIZE !== 0) return CODE_DATA;
+        break;
+    case ALG_XTS:
+        if (mode !== MODE_ENCRYPT && mode !== MODE_DECRYPT) return CODE_ARG;
+        if (key.length !== KEY_SIZE || key2.length !== KEY_SIZE) return CODE_ARG;
+        if (offset !== 0) return CODE_UNSUPPORTED;
+        if (src && src.mem && src.mem.length < BLOCK_SIZE) return CODE_ARG;
+        try {
+            requireSector(req.sector === undefined ? 0 : req.sector);
+        } catch (e) {
+            return CODE_ARG;
+        }
+        break;
+    case ALG_AEAD:
+        if (mode !== MODE_SEAL && mode !== MODE_OPEN) return CODE_ARG;
+        if (key.length !== KEY_SIZE || iv.length !== NONCE_SIZE) return CODE_ARG;
+        if (mode === MODE_SEAL) {
+            if (req.outTag && req.outTag.length < TAG_SIZE) return CODE_ARG;
+        } else {
+            if (tag.length !== 0 && tag.length !== TAG_SIZE) return CODE_ARG;
+            if (tag.length === 0) {
+                if (!src || !src.mem || src.mem.length < TAG_SIZE) return CODE_ARG;
+                // 分块解密路径读不到尾部标签，输出也必须落在内存里走一次性验签
+                if (!dst || !dst.mem) return CODE_ARG;
+            }
+        }
+        break;
+    case ALG_HASH:
+        break;
+    case ALG_XOF: {
+        // 输出长度必须是有界安全整数，小数或超大值会让分块缓冲构造失败
+        const outLen = Number(req.outLen);
+        if (!Number.isSafeInteger(outLen) || outLen <= 0) return CODE_ARG;
+        break;
+    }
+    case ALG_MAC:
+        break;
+    case ALG_KDF: {
+        const outLen = Number(req.outLen);
+        if (!Number.isSafeInteger(outLen) || outLen <= 0) return CODE_ARG;
+        if (mode === MODE_HKDF) {
+            if (outLen > 255 * 32) return CODE_ARG;
+        } else if (mode === MODE_PBKDF2) {
+            if (key.length === 0) return CODE_ARG;
+            if (!(Number(req.iterations) >= 1)) return CODE_ARG;
+        } else if (mode === MODE_DERIVE) {
+            if (!src || !src.mem) return CODE_ARG;
+            if (req.info === undefined || req.info === null) return CODE_ARG;
+        } else {
+            return CODE_ARG;
+        }
+        break;
+    }
+    case ALG_RANDOM:
+        if (mode === MODE_RANDOM_BYTES) {
+            const outLen = Number(req.outLen);
+            if (!Number.isSafeInteger(outLen) || outLen < 0) return CODE_ARG;
+        } else if (mode === MODE_RANDOM_NONCE) {
+            if (dst.mem && dst.mem.length < NONCE_SIZE) return CODE_BUFFER;
+        } else if (mode === MODE_RANDOM_HEALTH) {
+            if (!dst.mem) return CODE_ARG;
+        } else {
+            return CODE_ARG;
+        }
+        break;
+    default:
+        return CODE_ARG;
+    }
+    return CODE_OK;
+}
+
+// 分块处理器基类，execute 和增量调用共用
+class StreamProc {
+    constructor(sink) {
+        this.sink = makeSink(sink);
+    }
+    get written() {
+        return this.sink.written;
+    }
+    update() {
+        throw new Error('未实现');
+    }
+    finish() {
+        return CODE_OK;
+    }
+    destroy() {}
+}
+
+class CtrProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.key = asBytes(req.key);
+        this.cipher = new BlockCipher(this.key);
+        this.ctr = new CtrState(this.cipher, asBytes(req.iv), requestOffset(req));
+    }
+    update(data) {
+        return this.sink.writeBytes(this.ctr.crypt(data));
+    }
+    destroy() {
+        this.cipher.zeroize();
+    }
+}
+
+class CbcEncProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.key = asBytes(req.key);
+        this.cipher = new BlockCipher(this.key);
+        this.prev = new Uint8Array(BLOCK_SIZE);
+        this.prev.set(asBytes(req.iv));
+        this.carry = new Uint8Array(BLOCK_SIZE);
+        this.carryLen = 0;
+    }
+    pushBlock(blk) {
+        const x = new Uint8Array(BLOCK_SIZE);
+        for (let i = 0; i < 32; i++) x[i] = blk[i] ^ this.prev[i];
+        this.cipher.encryptBlock(x, x);
+        this.prev.set(x);
+        return this.sink.writeBytes(x);
+    }
+    update(data) {
+        let off = 0;
+        if (this.carryLen > 0) {
+            const take = Math.min(32 - this.carryLen, data.length);
+            this.carry.set(data.subarray(0, take), this.carryLen);
+            this.carryLen += take;
+            off = take;
+            if (this.carryLen === 32) {
+                if (!this.pushBlock(this.carry)) return false;
+                this.carryLen = 0;
+            }
+        }
+        while (off + 32 <= data.length) {
+            if (!this.pushBlock(data.subarray(off, off + 32))) return false;
+            off += 32;
+        }
+        if (off < data.length) {
+            this.carry.set(data.subarray(off), 0);
+            this.carryLen = data.length - off;
+        }
+        return true;
+    }
+    finish() {
+        const padLen = 32 - this.carryLen;
+        for (let i = this.carryLen; i < 32; i++) this.carry[i] = padLen;
+        this.carryLen = 0;
+        return this.pushBlock(this.carry) ? CODE_OK : CODE_BUFFER;
+    }
+    destroy() {
+        this.cipher.zeroize();
+    }
+}
+
+class CbcDecProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.key = asBytes(req.key);
+        this.cipher = new BlockCipher(this.key);
+        this.prev = new Uint8Array(BLOCK_SIZE);
+        this.prev.set(asBytes(req.iv));
+        this.pending = new Uint8Array(BLOCK_SIZE);
+        this.hasPending = false;
+        this.carry = new Uint8Array(BLOCK_SIZE);
+        this.carryLen = 0;
+    }
+    emit(blk) {
+        const dec = new Uint8Array(BLOCK_SIZE);
+        this.cipher.decryptBlock(blk, dec);
+        for (let i = 0; i < 32; i++) dec[i] ^= this.prev[i];
+        this.prev.set(blk);
+        return this.sink.writeBytes(dec);
+    }
+    feedBlock(blk) {
+        if (this.hasPending) {
+            if (!this.emit(this.pending)) return false;
+        }
+        this.pending.set(blk);
+        this.hasPending = true;
+        return true;
+    }
+    update(data) {
+        let off = 0;
+        if (this.carryLen > 0) {
+            const take = Math.min(32 - this.carryLen, data.length);
+            this.carry.set(data.subarray(0, take), this.carryLen);
+            this.carryLen += take;
+            off = take;
+            if (this.carryLen === 32) {
+                if (!this.feedBlock(this.carry)) return false;
+                this.carryLen = 0;
+            }
+        }
+        while (off + 32 <= data.length) {
+            if (!this.feedBlock(data.subarray(off, off + 32))) return false;
+            off += 32;
+        }
+        if (off < data.length) {
+            this.carry.set(data.subarray(off), 0);
+            this.carryLen = data.length - off;
+        }
+        return true;
+    }
+    finish() {
+        if (this.carryLen !== 0 || !this.hasPending) return CODE_DATA;
+        const dec = new Uint8Array(BLOCK_SIZE);
+        this.cipher.decryptBlock(this.pending, dec);
+        for (let i = 0; i < 32; i++) dec[i] ^= this.prev[i];
+
+        // 常量时间校验 PKCS#7 填充，与 C++/Go/Rust 的掩码写法保持一致
+        const padLen = dec[31];
+        let bad = ((((padLen - 1) >>> 31) | ((32 - padLen) >>> 31)) & 1);
+        for (let i = 0; i < 32; i++) {
+            const b = dec[31 - i];
+            const idxDiff = (padLen - i - 1) | 0;  // 转成有符号 32 位
+            const mask = (0 - (((idxDiff >>> 31) ^ 1) & 0xff)) & 0xff;
+            bad |= ((b ^ padLen) & mask) & 0xff;
+        }
+        if (bad) return CODE_DATA;
+
+        const plainLen = 32 - padLen;
+        if (plainLen > 0 && !this.sink.writeBytes(dec.subarray(0, plainLen))) return CODE_BUFFER;
+        return CODE_OK;
+    }
+    destroy() {
+        this.cipher.zeroize();
+    }
+}
+
+class XtsProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.encrypt = (req.mode | 0) === MODE_ENCRYPT;
+        this.c1 = new BlockCipher(asBytes(req.key));
+        this.c2 = new BlockCipher(asBytes(req.key2));
+        this.tweak = new Uint8Array(32);
+        writeU64LE(this.tweak, 24, requireSector(req.sector === undefined ? 0 : req.sector));
+        this.c2.encryptBlock(this.tweak, this.tweak);
+        this.hold = new Uint8Array(64);
+        this.holdLen = 0;
+    }
+    update(data) {
+        // 先把上次留下的尾巴和新数据拼起来，再处理到只剩最后 32～63 字节
+        const combined = new Uint8Array(this.holdLen + data.length);
+        combined.set(this.hold.subarray(0, this.holdLen), 0);
+        combined.set(data, this.holdLen);
+
+        let view = combined;
+        while (view.length > 63) {
+            let procBytes = Math.floor((view.length - 32) / 32) * 32;
+            if (procBytes > 1024 * 1024) procBytes = 1024 * 1024;
+            const out = new Uint8Array(procBytes);
+            xtsCryptBlocks(this.c1, this.tweak, view, out, 0, 0, procBytes / 32, this.encrypt);
+            if (!this.sink.writeBytes(out)) return false;
+            view = view.subarray(procBytes);
         }
 
-        // CTR 解密
-        return ctrCrypt(encKey, nonce, ct);
-    } finally {
-        wipe(encKey, macKey);
+        this.holdLen = view.length;
+        this.hold.set(view, 0);
+        return true;
+    }
+    finish() {
+        if (this.holdLen < 32) return CODE_DATA;
+        const out = new Uint8Array(this.holdLen);
+        const fullBlocks = Math.floor(this.holdLen / 32);
+        const partial = this.holdLen % 32;
+        let processBlocks = fullBlocks;
+        if (partial > 0) processBlocks = fullBlocks - 1;
+        if (processBlocks > 0) {
+            xtsCryptBlocks(this.c1, this.tweak, this.hold, out, 0, 0, processBlocks, this.encrypt);
+        }
+        if (partial > 0) {
+            xtsStealBlocks(this.c1, this.hold, out, 0, fullBlocks, partial, this.tweak, this.encrypt);
+        }
+        return this.sink.writeBytes(out) ? CODE_OK : CODE_BUFFER;
+    }
+    destroy() {
+        this.c1.zeroize();
+        this.c2.zeroize();
     }
 }
 
-// XOF
+class HashProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.hash = new Hash();
+    }
+    update(data) {
+        this.hash.write(data);
+        return true;
+    }
+    finish() {
+        return this.sink.writeBytes(this.hash.sum()) ? CODE_OK : CODE_BUFFER;
+    }
+}
 
-// 可变长度输出 XOF，先算哈希，再用哈希值当密钥对零块做 CTR 加密
-function xof(input, length) {
-    // NaN/小数长度会静默返回空数组，这里统一要求有界安全整数
-    requireSafeInt(length, 'XOF 输出长度', 0, 0x7fffffff);
-    if (length === 0) return new Uint8Array(0);
-    input = toBytesStrict(input, '输入');
-    const state = hashSum(input);
-    const c = new BlockCipher(state);
+class MacProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.hmac = makeHmacState(asBytes(req.key));
+    }
+    update(data) {
+        this.hmac.inner.write(data);
+        return true;
+    }
+    finish() {
+        return this.sink.writeBytes(finishHmacState(this.hmac)) ? CODE_OK : CODE_BUFFER;
+    }
+}
 
-    const counter = new Uint8Array(32);
+class XofProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.hash = new Hash();
+        this.outLen = Number(req.outLen);
+        this.offset = requestOffset(req);
+    }
+    update(data) {
+        this.hash.write(data);
+        return true;
+    }
+    finish() {
+        if (this.outLen <= 0) return CODE_OK;
+        const state = this.hash.sum();
+        const cipher = new BlockCipher(state);
+        const ctr = new CtrState(cipher, new Uint8Array(NONCE_SIZE), this.offset);
+        const zeros = new Uint8Array(Math.min(65536, this.outLen));
+        let done = 0;
+        let ok = true;
+        while (done < this.outLen) {
+            const n = Math.min(zeros.length, this.outLen - done);
+            if (!this.sink.writeBytes(ctr.crypt(zeros.subarray(0, n)))) {
+                ok = false;
+                break;
+            }
+            done += n;
+        }
+        cipher.zeroize();
+        return ok ? CODE_OK : CODE_BUFFER;
+    }
+}
+
+class AeadSealProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.key = asBytes(req.key);
+        this.nonce = asBytes(req.iv);
+        this.ad = asBytes(req.ad);
+        this.outTag = req.outTag || null;
+        const sub = deriveAEADKeys(this.key, this.nonce);
+        this.encKey = sub.encKey;
+        this.macKey = sub.macKey;
+        this.cipher = new BlockCipher(this.encKey);
+        this.ctr = new CtrState(this.cipher, this.nonce, requestOffset(req));
+        this.hmac = makeHmacState(this.macKey);
+        if (this.ad.length > 0) this.hmac.inner.write(this.ad);
+        this.ctLen = 0;
+    }
+    update(data) {
+        const ct = this.ctr.crypt(data);
+        if (!this.sink.writeBytes(ct)) return false;
+        this.hmac.inner.write(ct);
+        this.ctLen += ct.length;
+        return true;
+    }
+    finish() {
+        const lenBuf = new Uint8Array(16);
+        writeU64LE(lenBuf, 0, BigInt(this.ad.length));
+        writeU64LE(lenBuf, 8, BigInt(this.ctLen));
+        this.hmac.inner.write(lenBuf);
+        const tag = finishHmacState(this.hmac).subarray(0, TAG_SIZE);
+        let ok;
+        if (this.outTag) {
+            this.outTag.set(tag, 0);
+            ok = true;
+        } else {
+            ok = this.sink.writeBytes(tag);
+        }
+        wipe(this.encKey, this.macKey);
+        return ok ? CODE_OK : CODE_BUFFER;
+    }
+    destroy() {
+        this.cipher.zeroize();
+        wipe(this.encKey, this.macKey);
+    }
+}
+
+class AeadOpenProc extends StreamProc {
+    constructor(req) {
+        super(req.dst);
+        this.key = asBytes(req.key);
+        this.nonce = asBytes(req.iv);
+        this.ad = asBytes(req.ad);
+        this.expected = asBytes(req.tag);
+        const sub = deriveAEADKeys(this.key, this.nonce);
+        this.encKey = sub.encKey;
+        this.macKey = sub.macKey;
+        this.cipher = new BlockCipher(this.encKey);
+        this.ctr = new CtrState(this.cipher, this.nonce, requestOffset(req));
+        this.hmac = makeHmacState(this.macKey);
+        if (this.ad.length > 0) this.hmac.inner.write(this.ad);
+        this.ctLen = 0;
+    }
+    update(data) {
+        this.hmac.inner.write(data);
+        this.ctLen += data.length;
+        return this.sink.writeBytes(this.ctr.crypt(data));
+    }
+    finish() {
+        const lenBuf = new Uint8Array(16);
+        writeU64LE(lenBuf, 0, BigInt(this.ad.length));
+        writeU64LE(lenBuf, 8, BigInt(this.ctLen));
+        this.hmac.inner.write(lenBuf);
+        const tag = finishHmacState(this.hmac).subarray(0, TAG_SIZE);
+        const ok = constantTimeCompare(tag, this.expected);
+        wipe(this.encKey, this.macKey);
+        return ok ? CODE_OK : CODE_AUTH_FAIL;
+    }
+    destroy() {
+        this.cipher.zeroize();
+        wipe(this.encKey, this.macKey);
+    }
+}
+
+function createProc(req) {
+    switch (req.alg | 0) {
+    case ALG_CTR: return new CtrProc(req);
+    case ALG_CBC:
+        return (req.mode | 0) === MODE_ENCRYPT ? new CbcEncProc(req) : new CbcDecProc(req);
+    case ALG_XTS: return new XtsProc(req);
+    case ALG_AEAD:
+        return (req.mode | 0) === MODE_SEAL ? new AeadSealProc(req) : new AeadOpenProc(req);
+    case ALG_HASH: return new HashProc(req);
+    case ALG_XOF: return new XofProc(req);
+    case ALG_MAC: return new MacProc(req);
+    default: return null;
+    }
+}
+
+// 生成随机字节，依赖运行环境的 Web Crypto
+function apiRandomBytes(length) {
     const out = new Uint8Array(length);
-    const ks = new Uint8Array(32);
-    let baseCtr = 0n;
-    let written = 0;
-    while (written < length) {
-        const end = Math.min(written + 32, length);
-        writeU64LE(counter, 24, baseCtr);
-        c.encryptBlock(counter, ks);
-        const n = end - written;
-        for (let i = 0; i < n; i++) out[written + i] = ks[i];
-        written = end;
-        baseCtr++;
+    let g = null;
+    if (typeof globalThis !== 'undefined' && globalThis.crypto) g = globalThis.crypto;
+    if (!g && typeof require === 'function') {
+        try { g = require('crypto').webcrypto; } catch (e) { g = null; }
     }
-    c.zeroize();
+    if (!g || typeof g.getRandomValues !== 'function') return null;
+    for (let off = 0; off < length; off += 65536) {
+        g.getRandomValues(out.subarray(off, Math.min(length, off + 65536)));
+    }
     return out;
 }
 
-// 单块加解密对外接口
+// 执行一次完整请求
+function execute(req) {
+    let code;
+    try {
+        code = validateRequest(req, true);
+    } catch (e) {
+        // 入参类型不对时校验函数会抛异常，这里统一折算成参数错误码
+        return { code: CODE_ARG, processed: 0, written: 0 };
+    }
+    if (code !== CODE_OK) return { code, processed: 0, written: 0 };
 
-function blockEncrypt(key, plaintext) {
-    key = toBytesStrict(key, '密钥');
-    plaintext = toBytesStrict(plaintext, '明文');
-    if (plaintext.length !== BLOCK_SIZE) throw new Error(`明文必须 ${BLOCK_SIZE} 字节`);
-    const c = new BlockCipher(key);
-    const out = new Uint8Array(32);
-    c.encryptBlock(plaintext, out);
-    c.zeroize();
-    return out;
+    const alg = req.alg | 0;
+    const mode = req.mode | 0;
+    const src = req.src;
+    const dst = req.dst;
+    const sink = makeSink(dst);
+    const memoryPair = src && src.mem && dst && dst.mem;
+
+    try {
+        if (alg === ALG_BLOCK) {
+            const c = new BlockCipher(asBytes(req.key));
+            const out = new Uint8Array(BLOCK_SIZE);
+            if (mode === MODE_ENCRYPT) c.encryptBlock(src.mem, out);
+            else c.decryptBlock(src.mem, out);
+            c.zeroize();
+            if (!sink.writeBytes(out)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+            return { code: CODE_OK, processed: BLOCK_SIZE, written: sink.written };
+        }
+
+        if (alg === ALG_RANDOM) {
+            if (mode === MODE_RANDOM_HEALTH) {
+                // 浏览器/Node 没有库内 DRBG，健康检测不适用
+                return { code: CODE_UNSUPPORTED, processed: 0, written: 0 };
+            }
+            const len = mode === MODE_RANDOM_NONCE ? NONCE_SIZE : Number(req.outLen);
+            if (len <= 0) return { code: CODE_OK, processed: 0, written: 0 };
+            const bytes = apiRandomBytes(len);
+            if (!bytes) return { code: CODE_UNSUPPORTED, processed: 0, written: 0 };
+            if (!sink.writeBytes(bytes)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+            return { code: CODE_OK, processed: len, written: sink.written };
+        }
+
+        if (alg === ALG_KDF) {
+            const outLen = Number(req.outLen);
+            let out;
+            if (mode === MODE_HKDF) {
+                out = hkdf(asBytes(req.key), asBytes(req.salt), asBytes(req.info), outLen);
+            } else if (mode === MODE_PBKDF2) {
+                out = pbkdf2(asBytes(req.key), asBytes(req.salt), Number(req.iterations), outLen);
+            } else {
+                out = deriveKey(asBytes(req.info), asBytes(req.src.mem), outLen);
+            }
+            if (!sink.writeBytes(out)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+            return { code: CODE_OK, processed: src && src.mem ? src.mem.length : 0, written: sink.written };
+        }
+
+        // 内存到内存走一次性直通，其余走分块处理器
+        if (memoryPair) {
+            if (alg === ALG_CTR) {
+                const c = new BlockCipher(asBytes(req.key));
+                const ctr = new CtrState(c, asBytes(req.iv), requestOffset(req));
+                const out = ctr.crypt(src.mem);
+                c.zeroize();
+                if (!sink.writeBytes(out)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+            if (alg === ALG_CBC) {
+                const out = mode === MODE_ENCRYPT
+                    ? cbcEncrypt(asBytes(req.key), asBytes(req.iv), src.mem)
+                    : cbcDecrypt(asBytes(req.key), asBytes(req.iv), src.mem);
+                if (!sink.writeBytes(out)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+            if (alg === ALG_XTS) {
+                const c1 = new BlockCipher(asBytes(req.key));
+                const c2 = new BlockCipher(asBytes(req.key2));
+                const out = xtsProcess(c1, c2, src.mem,
+                    requireSector(req.sector === undefined ? 0 : req.sector), mode === MODE_ENCRYPT);
+                c1.zeroize();
+                c2.zeroize();
+                if (!sink.writeBytes(out)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+            if (alg === ALG_AEAD) {
+                const sub = deriveAEADKeys(asBytes(req.key), asBytes(req.iv));
+                try {
+                    if (mode === MODE_SEAL) {
+                        const c = new BlockCipher(sub.encKey);
+                        const ctr = new CtrState(c, asBytes(req.iv), requestOffset(req));
+                        const ct = ctr.crypt(src.mem);
+                        c.zeroize();
+                        const tag = aeadComputeTag(sub.macKey, asBytes(req.ad), ct);
+                        let ok = sink.writeBytes(ct);
+                        if (ok) {
+                            if (req.outTag) {
+                                req.outTag.set(tag, 0);
+                            } else {
+                                ok = sink.writeBytes(tag);
+                            }
+                        }
+                        if (!ok) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                        return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+                    }
+                    const tagIn = asBytes(req.tag);
+                    const ctLen = tagIn.length === TAG_SIZE ? src.mem.length : src.mem.length - TAG_SIZE;
+                    const ct = src.mem.subarray(0, ctLen);
+                    const expected = tagIn.length === TAG_SIZE ? tagIn : src.mem.subarray(ctLen);
+                    const actual = aeadComputeTag(sub.macKey, asBytes(req.ad), ct);
+                    if (!constantTimeCompare(actual, expected)) {
+                        return { code: CODE_AUTH_FAIL, processed: 0, written: 0 };
+                    }
+                    const c = new BlockCipher(sub.encKey);
+                    const ctr = new CtrState(c, asBytes(req.iv), requestOffset(req));
+                    const pt = ctr.crypt(ct);
+                    c.zeroize();
+                    if (!sink.writeBytes(pt)) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                    return { code: CODE_OK, processed: ctLen, written: sink.written };
+                } finally {
+                    wipe(sub.encKey, sub.macKey);
+                }
+            }
+            if (alg === ALG_HASH) {
+                if (!sink.writeBytes(hashSum(src.mem))) {
+                    return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                }
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+            if (alg === ALG_MAC) {
+                if (!sink.writeBytes(hmacCompute(asBytes(req.key), src.mem))) {
+                    return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                }
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+            if (alg === ALG_XOF) {
+                const state = hashSum(src.mem);
+                const cipher = new BlockCipher(state);
+                const ctr = new CtrState(cipher, new Uint8Array(NONCE_SIZE), requestOffset(req));
+                const outLen = Number(req.outLen);
+                const zeros = new Uint8Array(Math.min(65536, outLen));
+                let done = 0;
+                let ok = true;
+                while (done < outLen) {
+                    const n = Math.min(zeros.length, outLen - done);
+                    if (!sink.writeBytes(ctr.crypt(zeros.subarray(0, n)))) {
+                        ok = false;
+                        break;
+                    }
+                    done += n;
+                }
+                cipher.zeroize();
+                if (!ok) return { code: CODE_BUFFER, processed: 0, written: sink.written };
+                return { code: CODE_OK, processed: src.mem.length, written: sink.written };
+            }
+        }
+
+        // 分块路径
+        const proc = createProc(req);
+        if (!proc) return { code: CODE_UNSUPPORTED, processed: 0, written: 0 };
+        let processed = 0;
+        let feedOk = true;
+        try {
+            feedSource(src, (chunk) => {
+                if (!feedOk) return;
+                if (!proc.update(chunk)) {
+                    feedOk = false;
+                    return;
+                }
+                processed += chunk.length;
+            });
+            if (!feedSourceOk(src) && processed === 0) {
+                // 没有可用的数据源
+                return { code: CODE_ARG, processed: 0, written: proc.written };
+            }
+            if (!feedOk) return { code: CODE_BUFFER, processed, written: proc.written };
+            const finishCode = proc.finish();
+            return { code: finishCode, processed, written: proc.written };
+        } finally {
+            proc.destroy();
+        }
+    } catch (e) {
+        return { code: CODE_DATA, processed: 0, written: sink.written };
+    }
 }
 
-function blockDecrypt(key, ciphertext) {
-    key = toBytesStrict(key, '密钥');
-    ciphertext = toBytesStrict(ciphertext, '密文');
-    if (ciphertext.length !== BLOCK_SIZE) throw new Error(`密文必须 ${BLOCK_SIZE} 字节`);
-    const c = new BlockCipher(key);
-    const out = new Uint8Array(32);
-    c.decryptBlock(ciphertext, out);
-    c.zeroize();
-    return out;
+// feedSource 是否拿到了合法数据源
+function feedSourceOk(src) {
+    return !!(src && (src.mem || typeof src.read === 'function'));
+}
+
+// 增量调用，只支持本身能分块的算法
+function begin(req) {
+    let code;
+    try {
+        code = validateRequest(req, false);
+    } catch (e) {
+        // 入参类型不对时校验函数会抛异常，这里统一折算成参数错误码
+        return { code: CODE_ARG, ctx: null };
+    }
+    if (code !== CODE_OK) return { code, ctx: null };
+    if ((req.alg | 0) === ALG_AEAD && (req.mode | 0) === MODE_OPEN &&
+        asBytes(req.tag).length !== TAG_SIZE) {
+        return { code: CODE_ARG, ctx: null };
+    }
+    const proc = createProc(req);
+    if (!proc) return { code: CODE_UNSUPPORTED, ctx: null };
+    const ctx = {
+        proc,
+        processed: 0,
+        finished: false,
+        destroyed: false,
+        update(src) {
+            if (this.finished) return { code: CODE_STATE, processed: this.processed, written: this.proc.written };
+            let ok = true;
+            feedSource(src, (chunk) => {
+                if (!ok) return;
+                if (!this.proc.update(chunk)) {
+                    ok = false;
+                    return;
+                }
+                this.processed += chunk.length;
+            });
+            if (!feedSourceOk(src) && this.processed === 0) {
+                return { code: CODE_ARG, processed: 0, written: this.proc.written };
+            }
+            return { code: ok ? CODE_OK : CODE_BUFFER, processed: this.processed, written: this.proc.written };
+        },
+        finish() {
+            if (this.finished) return { code: CODE_STATE, processed: this.processed, written: this.proc.written };
+            this.finished = true;
+            const finishCode = this.proc.finish();
+            return { code: finishCode, processed: this.proc.written, written: this.proc.written };
+        },
+        free() {
+            this.finished = true;
+            // 收尾后也要抹掉密钥材料，重复调用只抹一次
+            if (!this.destroyed) {
+                this.destroyed = true;
+                this.proc.destroy();
+            }
+        }
+    };
+    return { code: CODE_OK, ctx };
 }
 
 // 导出接口
@@ -1203,42 +2240,16 @@ return {
     TAG_SIZE,
     ROUNDS,
 
-    // 分组密码
-    BlockCipher,
-    blockEncrypt,
-    blockDecrypt,
+    ALG_BLOCK, ALG_CTR, ALG_CBC, ALG_XTS, ALG_AEAD, ALG_HASH, ALG_XOF, ALG_MAC, ALG_KDF, ALG_RANDOM,
+    MODE_DEFAULT, MODE_ENCRYPT, MODE_DECRYPT, MODE_SEAL, MODE_OPEN,
+    MODE_HKDF, MODE_PBKDF2, MODE_DERIVE,
+    MODE_RANDOM_BYTES, MODE_RANDOM_NONCE, MODE_RANDOM_HEALTH,
+    CODE_OK, CODE_AUTH_FAIL, CODE_ARG, CODE_IO, CODE_BUFFER, CODE_RANGE, CODE_STATE,
+    CODE_UNSUPPORTED, CODE_DATA,
 
-    // CTR
-    ctrCrypt,
-
-    // CBC
-    cbcEncrypt,
-    cbcDecrypt,
-
-    // XTS
-    xtsEncrypt,
-    xtsDecrypt,
-
-    // AEAD
-    aeadEncrypt,
-    aeadDecrypt,
-
-    // 哈希
-    Hash,
-    hash: hashSum,
-    hashSum,
-    xof,
-
-    // HMAC
-    hmac: hmacCompute,
-
-    // KDF
-    hkdf,
-    pbkdf2,
-    deriveKey,
-
-    // 工具
-    constantTimeCompare,
+    // 唯一入口
+    execute,
+    begin,
 };
 
 }));

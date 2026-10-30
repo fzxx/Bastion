@@ -1,5 +1,5 @@
-//! Bastion SIMD 硬件加速（x86_64）：N 块的同一状态字放到同一向量寄存器，一次处理 N 块
-//! SSE2 在 x86_64 平台默认可用，AVX2 需运行时检测
+//! Bastion SIMD 硬件加速（x86_64）
+//! SSE2 默认可用，AVX2 需运行时检测；N 块的同一状态字并排进同一向量寄存器，一次处理 N 块
 
 // SIMD 批量函数需要操作 8 个并行向量寄存器，参数数量超出常规限制
 #![allow(clippy::too_many_arguments)]
@@ -312,10 +312,12 @@ unsafe fn encrypt_blocks_batch4_sse2(
 
     let mut i = 0usize;
     while i + 3 < n {
-        let c0 = base_ctr + i as u64;
-        let c1 = base_ctr + i as u64 + 1;
-        let c2 = base_ctr + i as u64 + 2;
-        let c3 = base_ctr + i as u64 + 3;
+        // 回绕加法与标量路径无符号溢出语义一致，counter 接近 u64 上限时 debug 构建不会 panic
+        let ctr_i = base_ctr.wrapping_add(i as u64);
+        let c0 = ctr_i;
+        let c1 = ctr_i.wrapping_add(1);
+        let c2 = ctr_i.wrapping_add(2);
+        let c3 = ctr_i.wrapping_add(3);
 
         let mut r0 = v_n0; let mut r1 = v_n1;
         let mut r2 = v_n2; let mut r3 = v_n3;
@@ -362,9 +364,7 @@ unsafe fn encrypt_blocks_batch4_sse2(
     }
 }
 
-// ======================================================================
-// AVX2 实现
-// ======================================================================
+// ===== AVX2 实现 =====
 
 macro_rules! define_rotr32_avx2 {
     ($($name:ident = $r:expr),* $(,)?) => {
@@ -629,14 +629,15 @@ unsafe fn encrypt_blocks_batch8_avx2(
 
     let mut i = 0usize;
     while i + 7 < n {
-        let c0 = base_ctr + i as u64;
-        let c1 = base_ctr + i as u64 + 1;
-        let c2 = base_ctr + i as u64 + 2;
-        let c3 = base_ctr + i as u64 + 3;
-        let c4 = base_ctr + i as u64 + 4;
-        let c5 = base_ctr + i as u64 + 5;
-        let c6 = base_ctr + i as u64 + 6;
-        let c7 = base_ctr + i as u64 + 7;
+        let ctr_i = base_ctr.wrapping_add(i as u64);
+        let c0 = ctr_i;
+        let c1 = ctr_i.wrapping_add(1);
+        let c2 = ctr_i.wrapping_add(2);
+        let c3 = ctr_i.wrapping_add(3);
+        let c4 = ctr_i.wrapping_add(4);
+        let c5 = ctr_i.wrapping_add(5);
+        let c6 = ctr_i.wrapping_add(6);
+        let c7 = ctr_i.wrapping_add(7);
 
         let mut r0 = v_n0; let mut r1 = v_n1;
         let mut r2 = v_n2; let mut r3 = v_n3;
@@ -1064,6 +1065,7 @@ pub fn encrypt_blocks_dispatched(
 ) {
     let len = src.len();
     if len == 0 { return; }
+    assert!(dst.len() >= len);
     let level = get_simd_level();
     let keys = &cipher.round_keys;
     let rounds = cipher.rounds;
@@ -1095,7 +1097,7 @@ fn counter_from(offset: usize, base: &[u8; BLOCK_SIZE]) -> [u8; BLOCK_SIZE] {
     let mut ctr = *base;
     let base_ctr = u64::from_le_bytes([base[24], base[25], base[26], base[27],
                                         base[28], base[29], base[30], base[31]]);
-    ctr[24..32].copy_from_slice(&(base_ctr + (offset / BLOCK_SIZE) as u64).to_le_bytes());
+    ctr[24..32].copy_from_slice(&base_ctr.wrapping_add((offset / BLOCK_SIZE) as u64).to_le_bytes());
     ctr
 }
 
@@ -1105,6 +1107,7 @@ pub fn encrypt_blocks_from_input_dispatched(
 ) {
     let len = src.len();
     if len == 0 { return; }
+    assert!(dst.len() >= len);
     let level = get_simd_level();
     let keys = &cipher.round_keys;
     let rounds = cipher.rounds;
@@ -1145,6 +1148,7 @@ pub fn decrypt_blocks_dispatched(
 ) {
     let len = src.len();
     if len == 0 { return; }
+    assert!(dst.len() >= len);
     let level = get_simd_level();
     let keys = &cipher.round_keys;
     let rounds = cipher.rounds;
@@ -1196,12 +1200,17 @@ pub fn xts_process_segment_dispatched(
         // 整批处理
         while b < blocks {
             let remain = blocks - b;
-            let cur_batch;
-            if level >= 2 && remain >= 64 { cur_batch = 64; }
-            else if level >= 2 && remain >= 32 { cur_batch = 32; }
-            else if level >= 2 && remain >= 8 { cur_batch = 8; }
-            else if level >= 1 && remain >= 4 { cur_batch = 4; }
-            else { cur_batch = 1; }
+            let cur_batch = if level >= 2 && remain >= 64 {
+                64
+            } else if level >= 2 && remain >= 32 {
+                32
+            } else if level >= 2 && remain >= 8 {
+                8
+            } else if level >= 1 && remain >= 4 {
+                4
+            } else {
+                1
+            };
 
             // 预计算 cur_batch 个 tweak
             let mut tweaks = [[0u8; BLOCK_SIZE]; 64];
@@ -1223,13 +1232,14 @@ pub fn xts_process_segment_dispatched(
                 xor_block32_simd(&mut result[off + j * BLOCK_SIZE..off + (j + 1) * BLOCK_SIZE], &tweaks[j]);
             }
 
-            // 批量加解密（in-place：拷贝一份 src，加密到 dst 覆盖原数据）
+            // 批量加解密（in-place：先拷到栈缓冲，加密回原缓冲，避免每批堆分配）
             let blk_len = cur_batch * BLOCK_SIZE;
-            let src_copy = result[off..off + blk_len].to_vec();
+            let mut src_copy = [0u8; 64 * BLOCK_SIZE];
+            src_copy[..blk_len].copy_from_slice(&result[off..off + blk_len]);
             if encrypt {
-                encrypt_blocks_from_input_dispatched(cipher, &mut result[off..off + blk_len], &src_copy);
+                encrypt_blocks_from_input_dispatched(cipher, &mut result[off..off + blk_len], &src_copy[..blk_len]);
             } else {
-                decrypt_blocks_dispatched(cipher, &mut result[off..off + blk_len], &src_copy);
+                decrypt_blocks_dispatched(cipher, &mut result[off..off + blk_len], &src_copy[..blk_len]);
             }
 
             // 原地 XOR tweak
@@ -1240,4 +1250,257 @@ pub fn xts_process_segment_dispatched(
             b += cur_batch;
         }
     }
+}
+
+// ===== 4 条独立链哈希压缩 =====
+// 注入材料按 [轮+1][8 字][链] 布局（输入白化 + 16 轮复合注入），加密轮 4 条链并行
+
+// ===== 8 条独立链哈希压缩（AVX2） =====
+// 状态与白化字都按 [字][8 链] 布局传入，一个 __m256i 装下 8 条链的同名字，
+// 注入材料不预生成整表：轮内直接加载白化字行、广播轮常数，寄存器内复合
+
+/// 哈希能否走 AVX2 8 链路径（加密的 AVX2 检测同一套）
+pub(crate) fn hash_avx2_available() -> bool {
+    get_simd_level() >= 2
+}
+
+/// 哈希 S 盒能否走 AES-NI
+pub(crate) fn hash_aes_available() -> bool {
+    is_x86_feature_detected!("aes")
+}
+
+// 哈希 S 盒 AES-NI 常量：S(x) = affine(inv_0x2D(x))，映射到 AES 域后由 AESENCLAST 求逆与仿射，高低 4 位两张表两次查表异或
+const HASH_SBOX_PHI_LO: [u8; 16] = [
+    0x00, 0x01, 0x09, 0x08, 0x41, 0x40, 0x48, 0x49, 0x7F, 0x7E, 0x76, 0x77, 0x3E, 0x3F, 0x37, 0x36,
+];
+const HASH_SBOX_PHI_HI: [u8; 16] = [
+    0x00, 0xAA, 0x8D, 0x27, 0x89, 0x23, 0x04, 0xAE, 0xAD, 0x07, 0x20, 0x8A, 0x24, 0x8E, 0xA9, 0x03,
+];
+const HASH_SBOX_R_LO: [u8; 16] = [
+    0x00, 0x48, 0xC2, 0x8A, 0x23, 0x6B, 0xE1, 0xA9, 0xBF, 0xF7, 0x7D, 0x35, 0x9C, 0xD4, 0x5E, 0x16,
+];
+const HASH_SBOX_R_HI: [u8; 16] = [
+    0x00, 0xEE, 0xCB, 0x25, 0x12, 0xFC, 0xD9, 0x37, 0x2D, 0xC3, 0xE6, 0x08, 0x3F, 0xD1, 0xF4, 0x1A,
+];
+// AESENCLAST 的 ShiftRows 逆置换，把列优先布局的移位还原成逐字节顺序
+const HASH_SBOX_SHIFT_ROWS: [u8; 16] = [
+    0x00, 0x0D, 0x0A, 0x07, 0x04, 0x01, 0x0E, 0x0B, 0x08, 0x05, 0x02, 0x0F, 0x0C, 0x09, 0x06, 0x03,
+];
+// 基础 S 盒常数与 S0-S3 的 delta 逐字节合并后的小端 32 位字
+const HASH_SBOX_CONST: u32 = 0xD34AA4FE;
+
+#[inline]
+fn load16(t: &[u8; 16]) -> __m128i {
+    unsafe { _mm_loadu_si128(t.as_ptr() as *const __m128i) }
+}
+
+/// 16 字节的 S 盒替换：S(x) = affine(inv_0x2D(x))
+#[target_feature(enable = "avx2,aes")]
+unsafe fn hash_sbox16_aes(x: __m128i) -> __m128i {
+    let m0f = _mm_set1_epi8(0x0F);
+    let phi_lo = load16(&HASH_SBOX_PHI_LO);
+    let phi_hi = load16(&HASH_SBOX_PHI_HI);
+    let r_lo = load16(&HASH_SBOX_R_LO);
+    let r_hi = load16(&HASH_SBOX_R_HI);
+    let shift = load16(&HASH_SBOX_SHIFT_ROWS);
+
+    // 0x2D 域 -> AES 域的同构映射
+    let lo = _mm_shuffle_epi8(phi_lo, _mm_and_si128(x, m0f));
+    let hi = _mm_shuffle_epi8(phi_hi, _mm_and_si128(_mm_srli_epi16(x, 4), m0f));
+    let mut y = _mm_xor_si128(lo, hi);
+
+    // AESENCLAST 做 AddRoundKey(0) + SubBytes + ShiftRows，再还原字节位置
+    y = _mm_aesenclast_si128(y, _mm_setzero_si128());
+    y = _mm_shuffle_epi8(y, shift);
+
+    // 线性层换回 Bastion 仿射并叠加 S 盒常数
+    let lo = _mm_shuffle_epi8(r_lo, _mm_and_si128(y, m0f));
+    let hi = _mm_shuffle_epi8(r_hi, _mm_and_si128(_mm_srli_epi16(y, 4), m0f));
+    let y = _mm_xor_si128(lo, hi);
+    _mm_xor_si128(y, _mm_set1_epi32(HASH_SBOX_CONST as i32))
+}
+
+/// 32 字节（8 条链）的 S 盒替换：AESENCLAST 只有 128 位，拆成两个半区处理
+#[target_feature(enable = "avx2,aes")]
+unsafe fn hash_sbox32_aes(x: __m256i) -> __m256i {
+    let lo = _mm256_castsi256_si128(x);
+    let hi = _mm256_castsi256_si128(_mm256_permute2x128_si256(x, x, 0x11));
+    _mm256_set_m128i(hash_sbox16_aes(hi), hash_sbox16_aes(lo))
+}
+
+#[inline]
+unsafe fn load_lane8(k: &[u32; 8]) -> __m256i {
+    _mm256_loadu_si256(k.as_ptr() as *const __m256i)
+}
+
+/// 8 条链并排的 xmxFinalize（MurmurHash3 finalizer 的向量版）
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn xmx_finalize8x(x: __m256i, c: __m256i) -> __m256i {
+    let x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 16));
+    let x = _mm256_mullo_epi32(x, c);
+    let x = _mm256_xor_si256(x, _mm256_srli_epi32(x, 16));
+    let x = _mm256_mullo_epi32(x, c);
+    _mm256_xor_si256(x, _mm256_srli_epi32(x, 16))
+}
+
+/// 8 链轻量密钥映射的 AVX2 版本：乘法链 8 条链一次算完，S 盒按字散开查表后写回
+///
+/// # Safety
+/// data 须覆盖 8 个完整 chunk（8 KiB）且 block_off + 32 <= HASH_CHUNK_SIZE，否则越界读（UB）
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn hash_key_map8x_avx2(data: &[u8], block_off: usize, w_t: &mut [[u32; 8]; 8]) {
+    assert!(data.len() >= 8 * crate::HASH_CHUNK_SIZE);
+    assert!(block_off + 32 <= crate::HASH_CHUNK_SIZE);
+    let mut r = [_mm256_setzero_si256(); 8];
+    for (lane, slot) in r.iter_mut().enumerate() {
+        let p = data.as_ptr().add(lane * crate::HASH_CHUNK_SIZE + block_off);
+        *slot = _mm256_loadu_si256(p as *const __m256i);
+    }
+
+    // 8x8 个 32 位字的转置：8 条链各自连续 32 字节，转成“同一个字、8 条链”一列
+    let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
+    let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
+    let t2 = _mm256_unpacklo_epi32(r[2], r[3]);
+    let t3 = _mm256_unpackhi_epi32(r[2], r[3]);
+    let t4 = _mm256_unpacklo_epi32(r[4], r[5]);
+    let t5 = _mm256_unpackhi_epi32(r[4], r[5]);
+    let t6 = _mm256_unpacklo_epi32(r[6], r[7]);
+    let t7 = _mm256_unpackhi_epi32(r[6], r[7]);
+
+    let u0 = _mm256_unpacklo_epi64(t0, t2);
+    let u1 = _mm256_unpackhi_epi64(t0, t2);
+    let u2 = _mm256_unpacklo_epi64(t1, t3);
+    let u3 = _mm256_unpackhi_epi64(t1, t3);
+    let u4 = _mm256_unpacklo_epi64(t4, t6);
+    let u5 = _mm256_unpackhi_epi64(t4, t6);
+    let u6 = _mm256_unpacklo_epi64(t5, t7);
+    let u7 = _mm256_unpackhi_epi64(t5, t7);
+
+    r[0] = _mm256_permute2x128_si256(u0, u4, 0x20);
+    r[1] = _mm256_permute2x128_si256(u1, u5, 0x20);
+    r[2] = _mm256_permute2x128_si256(u2, u6, 0x20);
+    r[3] = _mm256_permute2x128_si256(u3, u7, 0x20);
+    r[4] = _mm256_permute2x128_si256(u0, u4, 0x31);
+    r[5] = _mm256_permute2x128_si256(u1, u5, 0x31);
+    r[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
+    r[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
+
+    let c = _mm256_set1_epi32(0x45d9f3b);
+    let use_aes = hash_aes_available();
+    for _ in 0..4 {
+        let mut t = r[7];
+        for i in (1..8).rev() {
+            t = _mm256_xor_si256(r[i - 1], xmx_finalize8x(t, c));
+            r[i - 1] = _mm256_xor_si256(r[i - 1], t);
+        }
+        r[7] = _mm256_xor_si256(r[7], xmx_finalize8x(t, c));
+
+        // 每次平移后对两个字做 S 盒替换，切断纯 ARX 的代数结构
+        if use_aes {
+            r[3] = hash_sbox32_aes(r[3]);
+            r[6] = hash_sbox32_aes(r[6]);
+        } else {
+            let mut tmp = [0u32; 8];
+            _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, r[3]);
+            for x in tmp.iter_mut() {
+                *x = crate::sbox_word_apply32(*x);
+            }
+            r[3] = _mm256_loadu_si256(tmp.as_ptr() as *const __m256i);
+            _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, r[6]);
+            for x in tmp.iter_mut() {
+                *x = crate::sbox_word_apply32(*x);
+            }
+            r[6] = _mm256_loadu_si256(tmp.as_ptr() as *const __m256i);
+        }
+    }
+
+    for (j, slot) in w_t.iter_mut().enumerate() {
+        _mm256_storeu_si256(slot.as_mut_ptr() as *mut __m256i, r[j]);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn hash_compress8x(
+    st_w: &mut [[u32; 8]; 8],
+    w_lo: &[[u32; 8]; 8],
+    w_hi: &[[u32; 8]; 8],
+    last: bool,
+) {
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = [
+        load_lane8(&st_w[0]),
+        load_lane8(&st_w[1]),
+        load_lane8(&st_w[2]),
+        load_lane8(&st_w[3]),
+        load_lane8(&st_w[4]),
+        load_lane8(&st_w[5]),
+        load_lane8(&st_w[6]),
+        load_lane8(&st_w[7]),
+    ];
+    let (o0, o1, o2, o3, o4, o5, o6, o7) = (s0, s1, s2, s3, s4, s5, s6, s7);
+
+    // 末块封口常数加进待加密的链值
+    if last {
+        s0 = _mm256_add_epi32(s0, _mm256_set1_epi32(crate::FINAL_CONST[0] as i32));
+        s1 = _mm256_add_epi32(s1, _mm256_set1_epi32(crate::FINAL_CONST[1] as i32));
+        s2 = _mm256_add_epi32(s2, _mm256_set1_epi32(crate::FINAL_CONST[2] as i32));
+        s3 = _mm256_add_epi32(s3, _mm256_set1_epi32(crate::FINAL_CONST[3] as i32));
+        s4 = _mm256_add_epi32(s4, _mm256_set1_epi32(crate::FINAL_CONST[4] as i32));
+        s5 = _mm256_add_epi32(s5, _mm256_set1_epi32(crate::FINAL_CONST[5] as i32));
+        s6 = _mm256_add_epi32(s6, _mm256_set1_epi32(crate::FINAL_CONST[6] as i32));
+        s7 = _mm256_add_epi32(s7, _mm256_set1_epi32(crate::FINAL_CONST[7] as i32));
+    }
+
+    // 输入白化：两半白化字行直接异或，不落中间表
+    s0 = _mm256_xor_si256(s0, _mm256_xor_si256(load_lane8(&w_lo[0]), load_lane8(&w_hi[0])));
+    s1 = _mm256_xor_si256(s1, _mm256_xor_si256(load_lane8(&w_lo[1]), load_lane8(&w_hi[1])));
+    s2 = _mm256_xor_si256(s2, _mm256_xor_si256(load_lane8(&w_lo[2]), load_lane8(&w_hi[2])));
+    s3 = _mm256_xor_si256(s3, _mm256_xor_si256(load_lane8(&w_lo[3]), load_lane8(&w_hi[3])));
+    s4 = _mm256_xor_si256(s4, _mm256_xor_si256(load_lane8(&w_lo[4]), load_lane8(&w_hi[4])));
+    s5 = _mm256_xor_si256(s5, _mm256_xor_si256(load_lane8(&w_lo[5]), load_lane8(&w_hi[5])));
+    s6 = _mm256_xor_si256(s6, _mm256_xor_si256(load_lane8(&w_lo[6]), load_lane8(&w_hi[6])));
+    s7 = _mm256_xor_si256(s7, _mm256_xor_si256(load_lane8(&w_lo[7]), load_lane8(&w_hi[7])));
+
+    for r in 0..crate::DEFAULT_ROUNDS {
+        if r % 2 == 0 {
+            g_mix_avx2(&mut s0, &mut s1, &mut s2, &mut s3, &mut s4, &mut s5, &mut s6, &mut s7);
+        } else {
+            h_mix_avx2(&mut s0, &mut s1, &mut s2, &mut s3, &mut s4, &mut s5, &mut s6, &mut s7);
+        }
+        // ShiftRows：单个 8-循环置换，循环 (0 2 7 1 5 4 3 6)
+        let t = s0;
+        s0 = s2; s2 = s7; s7 = s1; s1 = s5;
+        s5 = s4; s4 = s3; s3 = s6; s6 = t;
+
+        // 白化字行加载 + 轮常数广播，寄存器内复合注入；后半换 wHi 与 5r 序号
+        let rc = &crate::ROUND_CONSTANTS[r];
+        let (key, kr) = if r < 8 { (w_lo, 3 * r) } else { (w_hi, 5 * (r - 8)) };
+        s0 = _mm256_add_epi32(s0, _mm256_xor_si256(load_lane8(&key[kr & 7]), _mm256_set1_epi32(rc[0] as i32)));
+        s1 = _mm256_add_epi32(s1, _mm256_xor_si256(load_lane8(&key[(kr + 1) & 7]), _mm256_set1_epi32(rc[1] as i32)));
+        s2 = _mm256_add_epi32(s2, _mm256_xor_si256(load_lane8(&key[(kr + 2) & 7]), _mm256_set1_epi32(rc[2] as i32)));
+        s3 = _mm256_add_epi32(s3, _mm256_xor_si256(load_lane8(&key[(kr + 3) & 7]), _mm256_set1_epi32(rc[3] as i32)));
+        s4 = _mm256_add_epi32(s4, _mm256_xor_si256(load_lane8(&key[(kr + 4) & 7]), _mm256_set1_epi32(rc[4] as i32)));
+        s5 = _mm256_add_epi32(s5, _mm256_xor_si256(load_lane8(&key[(kr + 5) & 7]), _mm256_set1_epi32(rc[5] as i32)));
+        s6 = _mm256_add_epi32(s6, _mm256_xor_si256(load_lane8(&key[(kr + 6) & 7]), _mm256_set1_epi32(rc[6] as i32)));
+        s7 = _mm256_add_epi32(s7, _mm256_xor_si256(load_lane8(&key[(kr + 7) & 7]), _mm256_set1_epi32(rc[7] as i32)));
+    }
+
+    // 前馈：加密结果与（旧链值 + 前馈常数）异或
+    s0 = _mm256_xor_si256(s0, _mm256_add_epi32(o0, _mm256_set1_epi32(crate::FEED_CONST[0] as i32)));
+    s1 = _mm256_xor_si256(s1, _mm256_add_epi32(o1, _mm256_set1_epi32(crate::FEED_CONST[1] as i32)));
+    s2 = _mm256_xor_si256(s2, _mm256_add_epi32(o2, _mm256_set1_epi32(crate::FEED_CONST[2] as i32)));
+    s3 = _mm256_xor_si256(s3, _mm256_add_epi32(o3, _mm256_set1_epi32(crate::FEED_CONST[3] as i32)));
+    s4 = _mm256_xor_si256(s4, _mm256_add_epi32(o4, _mm256_set1_epi32(crate::FEED_CONST[4] as i32)));
+    s5 = _mm256_xor_si256(s5, _mm256_add_epi32(o5, _mm256_set1_epi32(crate::FEED_CONST[5] as i32)));
+    s6 = _mm256_xor_si256(s6, _mm256_add_epi32(o6, _mm256_set1_epi32(crate::FEED_CONST[6] as i32)));
+    s7 = _mm256_xor_si256(s7, _mm256_add_epi32(o7, _mm256_set1_epi32(crate::FEED_CONST[7] as i32)));
+
+    _mm256_storeu_si256(st_w[0].as_mut_ptr() as *mut __m256i, s0);
+    _mm256_storeu_si256(st_w[1].as_mut_ptr() as *mut __m256i, s1);
+    _mm256_storeu_si256(st_w[2].as_mut_ptr() as *mut __m256i, s2);
+    _mm256_storeu_si256(st_w[3].as_mut_ptr() as *mut __m256i, s3);
+    _mm256_storeu_si256(st_w[4].as_mut_ptr() as *mut __m256i, s4);
+    _mm256_storeu_si256(st_w[5].as_mut_ptr() as *mut __m256i, s5);
+    _mm256_storeu_si256(st_w[6].as_mut_ptr() as *mut __m256i, s6);
+    _mm256_storeu_si256(st_w[7].as_mut_ptr() as *mut __m256i, s7);
 }
